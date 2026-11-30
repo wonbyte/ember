@@ -7,8 +7,11 @@ import {
 	type LaunchRequest,
 	HARD_LIFETIME_MS,
 	MAX_ATTEMPTS,
+	MAX_RECOVERIES,
+	MAX_WAIT_MS,
 	Runner,
 	TOMBSTONE_TTL_MS,
+	WAIT_POLL_MS,
 } from "../src/runner";
 
 // ---------------------------------------------------------------------------
@@ -50,7 +53,18 @@ class FakeStorage {
 /** Replacement for `ctx.container`. */
 class FakeContainer {
 	running = false;
-	images = { runner: "registry.cloudflare.com/acct/ember-runner@sha256:abc" };
+	images: Record<string, string> = {
+		runner: "registry.cloudflare.com/acct/ember-runner@sha256:abc",
+		"runner-docker": "registry.cloudflare.com/acct/ember-runner-docker@sha256:def",
+	};
+	/** Hosts registered for interception, as "http:host" / "https:host". */
+	intercepted: string[] = [];
+	async interceptOutboundHttp(host: string): Promise<void> {
+		this.intercepted.push(`http:${host}`);
+	}
+	async interceptOutboundHttps(host: string): Promise<void> {
+		this.intercepted.push(`https:${host}`);
+	}
 	startOptions: ContainerStartupOptions | undefined;
 	inactivityTimeout: number | undefined;
 	destroyed = false;
@@ -130,23 +144,47 @@ class TestRunner extends Runner {
 	}
 }
 
+/** Replacement for the Coordinator: grants slots according to `grant`. */
+class FakeCoordinator {
+	grant = true;
+	acquired: { name: string; limit: number }[] = [];
+	released: string[] = [];
+	async acquire(name: string, limit: number): Promise<boolean> {
+		this.acquired.push({ name, limit });
+		return this.grant;
+	}
+	async release(name: string): Promise<void> {
+		this.released.push(name);
+	}
+}
+
 function setup(vars: Partial<Env> = {}) {
 	const storage = new FakeStorage();
 	const container = new FakeContainer();
 	const github = new FakeGitHub();
+	const coordinator = new FakeCoordinator();
+	const metrics: AnalyticsEngineDataPoint[] = [];
 	const pending: Promise<unknown>[] = [];
 	const ctx = {
 		storage,
 		container,
 		waitUntil: (promise: Promise<unknown>) => void pending.push(promise),
 		blockConcurrencyWhile: async (fn: () => Promise<unknown>) => fn(),
+		exports: {
+			EgressProxy: (options: unknown) => ({ egressProxyWith: options }),
+		},
 	} as unknown as DurableObjectState;
-	const env = { GITHUB_TOKEN: "pat", ...vars } as Env;
+	const env = {
+		GITHUB_TOKEN: "pat",
+		COORDINATOR: { getByName: () => coordinator },
+		METRICS: { writeDataPoint: (point: AnalyticsEngineDataPoint) => void metrics.push(point) },
+		...vars,
+	} as unknown as Env;
 	const runner = new TestRunner(ctx, env);
 	runner.setFetch(github.fetch);
 	/** Waits for background work registered with `ctx.waitUntil`. */
 	const settle = () => Promise.all(pending.splice(0));
-	return { runner, storage, container, github, settle };
+	return { runner, storage, container, github, coordinator, metrics, settle };
 }
 
 const REQUEST: LaunchRequest = {
@@ -157,13 +195,14 @@ const REQUEST: LaunchRequest = {
 	runnerName: "ember-42",
 	runnerLabels: ["self-hosted", "linux", "x64", "ember"],
 	instance: "standard-2",
+	image: "runner",
 };
 
 const START = Date.UTC(2026, 0, 1);
 
 /** Asserts that a job is over: only the tombstone and its expiry remain. */
 function expectFinished(storage: FakeStorage): void {
-	expect([...storage.data.keys()]).toEqual(["finishedAt"]);
+	expect([...storage.data.keys()].filter((key) => key !== "recoveries")).toEqual(["finishedAt"]);
 	expect(storage.alarm).toBe(Date.now() + TOMBSTONE_TTL_MS);
 }
 
@@ -491,5 +530,190 @@ describe("Runner: reload while the container is running", () => {
 		new TestRunner(ctx, { MAX_JOB_MINUTES: "45" } as Env);
 		await vi.waitFor(() => expect(container.inactivityTimeout).toBe(45 * 60_000));
 		expect(container.exit).toBeDefined();
+	});
+});
+
+describe("Runner: concurrency limit", () => {
+	it("asks the Coordinator for a slot before touching GitHub", async () => {
+		const { runner, coordinator, github, storage } = setup({ MAX_CONCURRENT_RUNNERS: "3" });
+		coordinator.grant = false;
+		await runner.launch(REQUEST);
+		await runner.alarm();
+
+		expect(coordinator.acquired).toEqual([{ name: "ember-42", limit: 3 }]);
+		expect(github.requests).toEqual([]);
+		// Waiting is not a failed attempt, and it polls as a fallback.
+		expect(storage.data.get("state")).toMatchObject({ phase: "provisioning", attempts: 0 });
+		expect(storage.alarm).toBe(Date.now() + WAIT_POLL_MS);
+	});
+
+	it("starts as soon as it is woken with a free slot", async () => {
+		const { runner, coordinator, container, storage } = setup();
+		coordinator.grant = false;
+		await runner.launch(REQUEST);
+		await runner.alarm();
+
+		coordinator.grant = true;
+		vi.advanceTimersByTime(30_000);
+		await runner.wake();
+		expect(storage.alarm).toBe(Date.now());
+		await runner.alarm();
+		expect(container.running).toBe(true);
+		expect(storage.data.get("state")).toMatchObject({ slotAt: Date.now(), attempts: 1 });
+	});
+
+	it("does not ask again once it holds a slot", async () => {
+		const { runner, coordinator, github } = setup();
+		github.failRegistrationWith = 500;
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		await runner.alarm();
+		expect(coordinator.acquired).toHaveLength(1);
+	});
+
+	it("skips the Coordinator when the limit is 0", async () => {
+		const { runner, coordinator, container } = setup({ MAX_CONCURRENT_RUNNERS: "0" });
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(coordinator.acquired).toEqual([]);
+		expect(container.running).toBe(true);
+	});
+
+	it("releases its slot when the job finishes", async () => {
+		const { runner, coordinator, container, github, settle } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		github.runnerStatus = "gone";
+		container.exit?.resolve();
+		await settle();
+		await runner.alarm();
+		expect(coordinator.released).toEqual(["ember-42"]);
+	});
+
+	it("gives up after waiting too long for a slot", async () => {
+		const { runner, coordinator, storage } = setup();
+		coordinator.grant = false;
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		vi.advanceTimersByTime(MAX_WAIT_MS + 1);
+		await runner.alarm();
+		expectFinished(storage);
+		expect(coordinator.released).toEqual(["ember-42"]);
+	});
+
+	it("is not woken into action once running", async () => {
+		const { runner, storage } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		const alarm = storage.alarm;
+		await runner.wake();
+		expect(storage.alarm).toBe(alarm);
+	});
+});
+
+describe("Runner: recovery by reconciliation", () => {
+	/** Runs a job to the point where its idle runner has been stopped. */
+	async function reaped() {
+		const context = setup({ IDLE_TIMEOUT_MINUTES: "1" });
+		await context.runner.launch(REQUEST);
+		await context.runner.alarm();
+		vi.advanceTimersByTime(60_000);
+		await context.runner.alarm();
+		expectFinished(context.storage);
+		return context;
+	}
+
+	it("restarts a finished job only when asked to recover", async () => {
+		const { runner } = await reaped();
+		expect(await runner.launch(REQUEST)).toBe("duplicate");
+		expect(await runner.launch(REQUEST, { recover: true })).toBe("accepted");
+	});
+
+	it("never interferes with a job in progress", async () => {
+		const { runner } = setup();
+		await runner.launch(REQUEST);
+		expect(await runner.launch(REQUEST, { recover: true })).toBe("duplicate");
+	});
+
+	it("stops recovering after MAX_RECOVERIES", async () => {
+		const { runner, storage } = await reaped();
+		for (let i = 0; i < MAX_RECOVERIES; i++) {
+			expect(await runner.launch(REQUEST, { recover: true })).toBe("accepted");
+			await runner.alarm();
+			vi.advanceTimersByTime(60_000);
+			await runner.alarm();
+			expectFinished(storage);
+		}
+		expect(await runner.launch(REQUEST, { recover: true })).toBe("duplicate");
+	});
+});
+
+describe("Runner: images, egress and metrics", () => {
+	it("starts the Docker image when the job asked for it", async () => {
+		const { runner, container } = setup();
+		await runner.launch({ ...REQUEST, image: "runner-docker" });
+		await runner.alarm();
+		expect(container.startOptions?.image).toBe(container.images["runner-docker"]);
+	});
+
+	it("fails clearly when the image is missing from the configuration", async () => {
+		const { runner, container, github } = setup();
+		delete container.images["runner-docker"];
+		await runner.launch({ ...REQUEST, image: "runner-docker" });
+		await runner.alarm();
+		expect(container.running).toBe(false);
+		// No runner is registered for an image that cannot be started.
+		expect(github.requests).toEqual([]);
+	});
+
+	it("leaves the Internet open by default", async () => {
+		const { runner, container } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(container.startOptions?.enableInternet).toBe(true);
+		expect(container.intercepted).toEqual([]);
+	});
+
+	it("restricts egress to the allowed hosts when configured", async () => {
+		const { runner, container } = setup({ EGRESS_ALLOWED_HOSTS: "registry.npmjs.org" });
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(container.startOptions?.enableInternet).toBe(false);
+		expect(container.intercepted).toContain("https:registry.npmjs.org");
+		expect(container.intercepted).toContain("http:registry.npmjs.org");
+		expect(container.intercepted).toContain("https:github.com");
+		expect(container.intercepted).toContain("https:*.githubusercontent.com");
+	});
+
+	it("records start and finish metrics", async () => {
+		const { runner, container, github, metrics, settle } = setup();
+		await runner.launch(REQUEST);
+		vi.advanceTimersByTime(4_000);
+		await runner.alarm();
+		vi.advanceTimersByTime(90_000);
+		github.runnerStatus = "gone";
+		container.exit?.resolve();
+		await settle();
+		await runner.alarm();
+
+		expect(metrics).toEqual([
+			{
+				indexes: ["wonbyte/ember"],
+				blobs: ["started", "wonbyte/ember", "standard-2", "runner", ""],
+				doubles: [4_000, 0, 1],
+			},
+			{
+				indexes: ["wonbyte/ember"],
+				blobs: ["finished", "wonbyte/ember", "standard-2", "runner", "completed"],
+				doubles: [0, 90_000, 1],
+			},
+		]);
+	});
+
+	it("works without a metrics binding", async () => {
+		const { runner, container } = setup({ METRICS: undefined });
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(container.running).toBe(true);
 	});
 });

@@ -12,6 +12,7 @@
  * - Bindings come from blocks such as `durable_objects` in `wrangler.jsonc`.
  */
 
+import type { Coordinator } from "./coordinator";
 import type { Runner } from "./runner";
 
 export interface Env {
@@ -24,6 +25,19 @@ export interface Env {
 	 */
 	RUNNER: DurableObjectNamespace<Runner>;
 
+	/**
+	 * The namespace for the {@link Coordinator} class. Only one instance is
+	 * ever used (named "global"): it enforces the concurrency limit and
+	 * remembers which repositories are active.
+	 */
+	COORDINATOR: DurableObjectNamespace<Coordinator>;
+
+	/**
+	 * Workers Analytics Engine dataset for job metrics. Optional: when the
+	 * binding is removed from wrangler.jsonc, metrics are simply not recorded.
+	 */
+	METRICS?: AnalyticsEngineDataset;
+
 	// --- Vars (see wrangler.jsonc for documentation of each) ----------------
 
 	RUNNER_LABEL?: string;
@@ -33,6 +47,8 @@ export interface Env {
 	ALLOWED_OWNERS?: string;
 	MAX_JOB_MINUTES?: string;
 	IDLE_TIMEOUT_MINUTES?: string;
+	MAX_CONCURRENT_RUNNERS?: string;
+	EGRESS_ALLOWED_HOSTS?: string;
 	GITHUB_API_URL?: string;
 
 	// --- Secrets ------------------------------------------------------------

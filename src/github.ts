@@ -45,6 +45,16 @@ export interface JitRunner {
 	jitConfig: string;
 }
 
+/** A job that GitHub reports as waiting for a runner. */
+export interface QueuedJob {
+	id: number;
+	name: string;
+	/** The job's `runs-on` labels. */
+	labels: string[];
+	/** When the job was created (milliseconds since 1970). */
+	createdAt: number;
+}
+
 /** What GitHub currently knows about a runner registration. */
 export type RunnerStatus = "busy" | "idle" | "gone";
 
@@ -149,6 +159,56 @@ export class GitHubClient {
 		await response.body?.cancel();
 	}
 
+	/**
+	 * Lists the jobs in this repository that are waiting for a runner.
+	 *
+	 * GitHub has no "list queued jobs" endpoint, so this takes two steps:
+	 * find workflow runs that are not finished, then list each run's jobs.
+	 * A run that is "in_progress" can still contain queued jobs (think of a
+	 * matrix where some jobs have started and others have not).
+	 *
+	 * @param maxRuns Upper bound on runs inspected per status, to keep the
+	 *                number of API requests predictable.
+	 */
+	async listQueuedJobs(maxRuns = 10): Promise<QueuedJob[]> {
+		const repoPath =
+			`/repos/${encodeURIComponent(this.target.owner)}/` + encodeURIComponent(this.target.repo);
+
+		const runIds = new Set<number>();
+		for (const status of ["queued", "in_progress"]) {
+			const response = await this.request(
+				"GET",
+				`${repoPath}/actions/runs?status=${status}&per_page=${maxRuns}`,
+			);
+			await this.assertOk(response, "list workflow runs");
+			const data = (await response.json()) as { workflow_runs: { id: number }[] };
+			for (const run of data.workflow_runs) runIds.add(run.id);
+		}
+
+		const jobs: QueuedJob[] = [];
+		for (const runId of runIds) {
+			// `filter=latest` returns only the most recent attempt of each job.
+			const response = await this.request(
+				"GET",
+				`${repoPath}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
+			);
+			await this.assertOk(response, "list a workflow run's jobs");
+			const data = (await response.json()) as {
+				jobs: { id: number; name: string; status: string; labels: string[]; created_at: string }[];
+			};
+			for (const job of data.jobs) {
+				if (job.status !== "queued") continue;
+				jobs.push({
+					id: job.id,
+					name: job.name,
+					labels: job.labels,
+					createdAt: Date.parse(job.created_at),
+				});
+			}
+		}
+		return jobs;
+	}
+
 	// -----------------------------------------------------------------------
 	// Internals
 	// -----------------------------------------------------------------------
@@ -203,10 +263,15 @@ export class GitHubClient {
 			// everything the App may do, on every repository it is installed
 			// on. Ask for a token limited to managing runners, and (for
 			// repository-level runners) to the one repository involved.
+			// "actions: read" is for the reconciliation sweep, which lists
+			// queued jobs; the App already needs it to receive job events.
 			const scope =
 				this.config.scope === "org"
-					? { permissions: { organization_self_hosted_runners: "write" } }
-					: { repositories: [this.target.repo], permissions: { administration: "write" } };
+					? { permissions: { organization_self_hosted_runners: "write", actions: "read" } }
+					: {
+							repositories: [this.target.repo],
+							permissions: { administration: "write", actions: "read" },
+						};
 			const response = await this.fetchImpl(
 				`${this.config.apiUrl}/app/installations/${this.target.installationId}/access_tokens`,
 				{
@@ -272,8 +337,8 @@ export class GitHubClient {
 		} else if (response.status === 403 || response.status === 404) {
 			hint =
 				this.config.scope === "org"
-					? ' Check that the credentials have the organization permission "Self-hosted runners: Read and write".'
-					: ' Check that the credentials have the repository permission "Administration: Read and write".';
+					? ' Check that the credentials have the organization permission "Self-hosted runners: Read and write" and the repository permission "Actions: Read-only".'
+					: ' Check that the credentials have the repository permissions "Administration: Read and write" and "Actions: Read-only".';
 		}
 		throw new GitHubError(
 			`GitHub returned ${response.status} while trying to ${action}: ${text}${hint}`,

@@ -46,3 +46,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: nproc && free -h && df -h /
+
+  docker:
+    # Add `-docker` for a machine with a running Docker daemon: needed for
+    # `docker build`, `docker compose`, `services:`, `container:` jobs and
+    # Docker-based actions. It can be combined with a size, as here.
+    runs-on: ember-standard-2-docker
+    timeout-minutes: 15
+    # A service container, started by the runner before the steps run.
+    services:
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker run --rm alpine:3 echo "hello from a container inside the job"

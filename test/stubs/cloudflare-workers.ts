@@ -12,3 +12,14 @@ export class DurableObject<Env = unknown> {
 		this.env = env;
 	}
 }
+
+/** Stand-in for the base class of callable Worker entrypoints. */
+export class WorkerEntrypoint<Env = unknown, Props = unknown> {
+	protected ctx: { props: Props };
+	protected env: Env;
+
+	constructor(ctx: { props: Props }, env: Env) {
+		this.ctx = ctx;
+		this.env = env;
+	}
+}

@@ -21,8 +21,10 @@ import {
 	matchJob,
 	runnerNameForJob,
 } from "./config";
+import { COORDINATOR_NAME } from "./coordinator";
 import { verifyWebhookSignature } from "./crypto";
 import type { Env } from "./env";
+import { log } from "./log";
 
 /** The parts of the `workflow_job` payload that we use. */
 interface WorkflowJobEvent {
@@ -64,7 +66,7 @@ async function withRetry<T>(call: () => Promise<T>): Promise<T> {
 		} catch (error) {
 			const delay = delaysMs[attempt];
 			if (delay === undefined) throw error;
-			console.warn(`Durable Object call failed, retrying in ${delay} ms:`, error);
+			log.warn("Durable Object call failed; retrying", { retryInMs: delay, error });
 			await new Promise((resolve) => setTimeout(resolve, delay));
 		}
 	}
@@ -82,18 +84,24 @@ function json(status: number, body: Record<string, unknown>): Response {
  * deliveries we deliberately ignore); 4xx/5xx marks it as failed in GitHub's
  * "Recent deliveries" list, which is where you look when debugging.
  */
-export async function handleWebhook(request: Request, env: Env): Promise<Response> {
+export async function handleWebhook(
+	request: Request,
+	env: Env,
+	// `ctx.waitUntil(promise)` lets work continue after the response has been
+	// sent. Optional so that tests can call this function without it.
+	ctx?: Pick<ExecutionContext, "waitUntil">,
+): Promise<Response> {
 	// --- 1. Configuration --------------------------------------------------
 	let config: Config;
 	try {
 		config = loadConfig(env);
 	} catch (error) {
 		if (!(error instanceof ConfigError)) throw error;
-		console.error("Invalid configuration:", error.message);
+		log.error("Invalid configuration", { error });
 		return json(500, { error: `Invalid configuration: ${error.message}` });
 	}
 	if (!env.GITHUB_WEBHOOK_SECRET) {
-		console.error("The GITHUB_WEBHOOK_SECRET secret is not set.");
+		log.error("The GITHUB_WEBHOOK_SECRET secret is not set");
 		return json(500, { error: "The GITHUB_WEBHOOK_SECRET secret is not set." });
 	}
 
@@ -147,6 +155,14 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
 		return json(200, { ok: true, ignored: "the job's runs-on labels are not for this runner" });
 	}
 
+	// Tell the Coordinator this repository is active, so the reconciliation
+	// sweep (reconcile.ts) knows to check it. Done in the background: it must
+	// neither delay nor fail the webhook.
+	const noted = env.COORDINATOR.getByName(COORDINATOR_NAME)
+		.noteRepo(owner, repository.name, event.installation?.id)
+		.catch((error: unknown) => log.warn("Could not record repository activity", { error }));
+	ctx?.waitUntil(noted);
+
 	// Each job gets its own runner, named after the job's ID. The same name
 	// identifies the Durable Object that supervises the runner's container.
 	const ownRunnerName = runnerNameForJob(config, job.id);
@@ -167,10 +183,17 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
 					runnerName: ownRunnerName,
 					runnerLabels: match.runnerLabels,
 					instance: match.instance,
+					image: match.image,
 				}),
 			);
 			// 202 Accepted: the runner is being started in the background.
-			return json(202, { ok: true, runner: ownRunnerName, instance: match.instance, result });
+			return json(202, {
+				ok: true,
+				runner: ownRunnerName,
+				instance: match.instance,
+				image: match.image,
+				result,
+			});
 		}
 
 		case "completed": {

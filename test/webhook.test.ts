@@ -20,12 +20,18 @@ function fakeEnv(vars: Partial<Env> = {}) {
 			calls.push({ name, method: "cancelIfIdle", args });
 		}),
 	});
+	const notedRepos: unknown[][] = [];
 	const env = {
 		GITHUB_WEBHOOK_SECRET: SECRET,
 		RUNNER: { getByName: (name: string) => stub(name) },
+		COORDINATOR: {
+			getByName: () => ({
+				noteRepo: async (...args: unknown[]) => void notedRepos.push(args),
+			}),
+		},
 		...vars,
 	} as unknown as Env;
-	return { env, calls };
+	return { env, calls, notedRepos };
 }
 
 /** Builds a signed webhook request, as GitHub would send it. */
@@ -109,6 +115,7 @@ describe("handleWebhook: resilience", () => {
 		let attempts = 0;
 		const env = {
 			GITHUB_WEBHOOK_SECRET: SECRET,
+			COORDINATOR: { getByName: () => ({ noteRepo: async () => {} }) },
 			RUNNER: {
 				getByName: () => ({
 					launch: async () => {
@@ -127,6 +134,7 @@ describe("handleWebhook: resilience", () => {
 		vi.spyOn(console, "warn").mockImplementation(() => {});
 		const env = {
 			GITHUB_WEBHOOK_SECRET: SECRET,
+			COORDINATOR: { getByName: () => ({ noteRepo: async () => {} }) },
 			RUNNER: {
 				getByName: () => ({
 					launch: async () => {
@@ -177,10 +185,36 @@ describe("handleWebhook: events", () => {
 						runnerName: "ember-42",
 						runnerLabels: ["self-hosted", "linux", "x64", "ember"],
 						instance: "standard-2",
+						image: "runner",
 					},
 				],
 			},
 		]);
+	});
+
+	it("records the repository as active, without failing if that breaks", async () => {
+		const { env, notedRepos } = fakeEnv();
+		await handleWebhook(webhook(jobEvent("queued")), env);
+		expect(notedRepos).toEqual([["wonbyte", "ember", 999]]);
+
+		const broken = fakeEnv();
+		(broken.env.COORDINATOR as unknown as { getByName: () => unknown }).getByName = () => ({
+			noteRepo: async () => {
+				throw new Error("coordinator down");
+			},
+		});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const response = await handleWebhook(webhook(jobEvent("queued")), broken.env);
+		expect(response.status).toBe(202);
+	});
+
+	it("selects the Docker image for a -docker label", async () => {
+		const { env, calls } = fakeEnv();
+		await handleWebhook(
+			webhook(jobEvent("queued", { labels: ["ember-standard-3-docker"] })),
+			env,
+		);
+		expect(calls[0]?.args[0]).toMatchObject({ instance: "standard-3", image: "runner-docker" });
 	});
 
 	it("uses the machine size requested by the label", async () => {

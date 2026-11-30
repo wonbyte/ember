@@ -20,15 +20,17 @@
  *                     save the details and set an alarm for "now". Saving
  *                     first means the job is not forgotten if anything
  *                     crashes afterwards.
- *   2. `alarm()`      Phase "provisioning": register a just-in-time runner
- *                     with GitHub, then start the container with the runner
- *                     configuration in an environment variable.
+ *   2. `alarm()`      Phase "provisioning": wait for a concurrency slot,
+ *                     register a just-in-time runner with GitHub, then start
+ *                     the container with the runner configuration in an
+ *                     environment variable.
  *   3. `alarm()`      Phase "running": once a minute, check on the
  *                     container. Stop it if it idles, overruns, or outlives
  *                     its job.
  *   4. Clean up       When the container has exited: remove any leftover
- *                     runner registration and erase this object's storage,
- *                     apart from a short-lived "finished" marker.
+ *                     runner registration, give the concurrency slot back,
+ *                     and erase this object's storage, apart from a
+ *                     short-lived "finished" marker.
  *
  * The runner program exits by itself after one job, so in the normal case
  * step 3 simply notices that the container is gone and proceeds to step 4.
@@ -38,9 +40,18 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { type Config, type InstanceType, loadConfig, MAX_JOB_MINUTES_LIMIT } from "./config";
+import {
+	type Config,
+	type ImageName,
+	type InstanceType,
+	loadConfig,
+	MAX_JOB_MINUTES_LIMIT,
+} from "./config";
+import { COORDINATOR_NAME } from "./coordinator";
+import type { EgressProps } from "./egress";
 import type { Env } from "./env";
 import { type FetchLike, GitHubClient } from "./github";
+import { log, recordMetric } from "./log";
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -59,8 +70,21 @@ export const COMPLETION_GRACE_MS = 30_000;
 /** How many times we try to get a runner started for one job. */
 export const MAX_ATTEMPTS = 5;
 
-/** Give up provisioning entirely this long after the job was queued. */
+/**
+ * Give up provisioning this long after the job got its concurrency slot (or
+ * was queued, when there is no concurrency limit).
+ */
 export const PROVISION_DEADLINE_MS = 15 * 60_000;
+
+/**
+ * While waiting for a concurrency slot, ask again this often. The
+ * Coordinator also wakes the next job in line the moment a slot frees up;
+ * this poll only matters if that wake-up call gets lost.
+ */
+export const WAIT_POLL_MS = 5 * 60_000;
+
+/** Stop waiting for a concurrency slot after this long. */
+export const MAX_WAIT_MS = 6 * 60 * 60_000;
 
 /**
  * How long a finished job is remembered. While the memory (a "tombstone")
@@ -71,10 +95,18 @@ export const PROVISION_DEADLINE_MS = 15 * 60_000;
 export const TOMBSTONE_TTL_MS = 24 * 60 * 60_000;
 
 /**
- * Absolute upper bound on how long one job may occupy this object, whatever
- * goes wrong: the provisioning window, plus the longest job Cloudflare
- * allows, plus some slack. It guarantees the alarm loop always ends, even if
- * (say) the GitHub credentials are revoked while a job is in flight.
+ * How many times reconciliation may restart a finished job (see `launch`).
+ * The limit stops a job that can never start, for example because of a
+ * broken image, from being retried every few minutes for a whole day.
+ */
+export const MAX_RECOVERIES = 3;
+
+/**
+ * Absolute upper bound on how long one job may occupy this object once it
+ * has a slot, whatever goes wrong: the provisioning window, plus the longest
+ * job Cloudflare allows, plus some slack. It guarantees the alarm loop
+ * always ends, even if (say) the GitHub credentials are revoked while a job
+ * is in flight.
  */
 export const HARD_LIFETIME_MS =
 	PROVISION_DEADLINE_MS + MAX_JOB_MINUTES_LIMIT * 60_000 + 15 * 60_000;
@@ -110,6 +142,8 @@ export interface LaunchRequest {
 	runnerLabels: string[];
 	/** Machine size for the container. */
 	instance: InstanceType;
+	/** Which image to start (with or without Docker). */
+	image: ImageName;
 }
 
 /** What we persist about the job between wake-ups. */
@@ -123,6 +157,8 @@ interface RunnerState extends LaunchRequest {
 	createdAt: number;
 	/** How many times provisioning has been attempted. */
 	attempts: number;
+	/** When the job received its concurrency slot. */
+	slotAt?: number;
 	/** GitHub's ID of the runner registration, once created. */
 	runnerId?: number;
 	/** When the container was started. */
@@ -132,16 +168,40 @@ interface RunnerState extends LaunchRequest {
 }
 
 /**
+ * Why a job ended. Recorded in logs and metrics.
+ *
+ * - completed:     the container exited (the normal case).
+ * - cancelled:     the job ended before a runner was started for it.
+ * - idle:          the runner received no job and was shut down.
+ * - timeout:       MAX_JOB_MINUTES was reached.
+ * - lingering:     the job completed but the runner did not exit.
+ * - gave_up:       the runner could not be started after several attempts.
+ * - queue_timeout: no concurrency slot became free in time.
+ * - hard_limit:    the absolute lifetime limit was reached.
+ */
+export type Outcome =
+	| "completed"
+	| "cancelled"
+	| "idle"
+	| "timeout"
+	| "lingering"
+	| "gave_up"
+	| "queue_timeout"
+	| "hard_limit";
+
+/**
  * Storage keys. `state` is written only by the alarm handler. The two flags
  * are written only by the RPC methods. Keeping them in separate keys means
  * an RPC call that arrives while the alarm handler is in the middle of a
  * slow network request cannot have its update overwritten.
  */
 const STATE_KEY = "state";
-/** Time the job finished; the only key left once a job is over. */
-const TOMBSTONE_KEY = "finishedAt";
 const COMPLETED_AT_KEY = "completedAt";
 const CANCEL_REQUESTED_KEY = "cancelRequested";
+/** Time the job finished; with RECOVERIES_KEY, all that remains afterwards. */
+const TOMBSTONE_KEY = "finishedAt";
+/** How many times reconciliation has restarted this job. */
+const RECOVERIES_KEY = "recoveries";
 
 // ---------------------------------------------------------------------------
 // The Durable Object
@@ -172,7 +232,7 @@ export class Runner extends DurableObject<Env> {
 				try {
 					await ctx.container?.setInactivityTimeout(loadConfig(env).maxJobMs);
 				} catch (error) {
-					console.error("Could not restore the inactivity timeout:", error);
+					log.error("Could not restore the inactivity timeout", { error });
 				}
 			});
 			this.observeExit();
@@ -180,19 +240,33 @@ export class Runner extends DurableObject<Env> {
 	}
 
 	// -----------------------------------------------------------------------
-	// RPC methods, called by the webhook handler
+	// RPC methods, called by the webhook handler and the reconciler
 	// -----------------------------------------------------------------------
 
 	/**
 	 * Accepts a job. Safe to call more than once for the same job (GitHub can
 	 * deliver a webhook twice): later calls are ignored.
 	 *
+	 * @param options.recover Set by the reconciler, which has just confirmed
+	 *   with GitHub that the job is still waiting. In that case a job we
+	 *   consider finished (its runner was stopped as idle, or never started)
+	 *   is started again, up to MAX_RECOVERIES times.
 	 * @returns "accepted" for a new job, "duplicate" if we already have it.
 	 */
-	async launch(request: LaunchRequest): Promise<"accepted" | "duplicate"> {
-		// Already in progress, or already finished (see TOMBSTONE_TTL_MS).
-		const known = await this.ctx.storage.get([STATE_KEY, TOMBSTONE_KEY]);
-		if (known.size > 0) return "duplicate";
+	async launch(
+		request: LaunchRequest,
+		options: { recover?: boolean } = {},
+	): Promise<"accepted" | "duplicate"> {
+		// A job in progress is never touched.
+		if (await this.ctx.storage.get(STATE_KEY)) return "duplicate";
+
+		// A finished job (see TOMBSTONE_TTL_MS) is restarted only on request.
+		if ((await this.ctx.storage.get(TOMBSTONE_KEY)) !== undefined) {
+			const recoveries = (await this.ctx.storage.get<number>(RECOVERIES_KEY)) ?? 0;
+			if (!options.recover || recoveries >= MAX_RECOVERIES) return "duplicate";
+			await this.ctx.storage.delete(TOMBSTONE_KEY);
+			await this.ctx.storage.put(RECOVERIES_KEY, recoveries + 1);
+		}
 
 		const state: RunnerState = {
 			...request,
@@ -231,11 +305,20 @@ export class Runner extends DurableObject<Env> {
 			// We have not heard of this job. Webhooks can arrive out of order,
 			// so its "queued" event may still be on the way: leave a tombstone
 			// so that it is ignored when it arrives.
-			if (!(await this.ctx.storage.get(TOMBSTONE_KEY))) await this.writeTombstone();
+			if ((await this.ctx.storage.get(TOMBSTONE_KEY)) === undefined) await this.writeTombstone();
 			return;
 		}
 		await this.ctx.storage.put(CANCEL_REQUESTED_KEY, true);
 		await this.ctx.storage.setAlarm(Date.now());
+	}
+
+	/**
+	 * Called by the Coordinator when a concurrency slot has become free and
+	 * this job is next in line: try again now instead of at the next poll.
+	 */
+	async wake(): Promise<void> {
+		const state = await this.ctx.storage.get<RunnerState>(STATE_KEY);
+		if (state?.phase === "provisioning") await this.ctx.storage.setAlarm(Date.now());
 	}
 
 	// -----------------------------------------------------------------------
@@ -261,13 +344,17 @@ export class Runner extends DurableObject<Env> {
 		}
 
 		// Safety net: no job may keep this loop alive beyond the hard limit.
-		if (Date.now() - state.createdAt > HARD_LIFETIME_MS) {
+		// (Time spent waiting for a slot is limited separately, in `provision`.)
+		const waitingForSlot = state.phase === "provisioning" && state.slotAt === undefined;
+		const lifetimeStart = state.slotAt ?? state.createdAt;
+		const hardLimit = waitingForSlot ? MAX_WAIT_MS + HARD_LIFETIME_MS : HARD_LIFETIME_MS;
+		if (Date.now() - lifetimeStart > hardLimit) {
 			try {
 				await this.ctx.container?.destroy();
 			} catch (error) {
-				console.error(`[${state.runnerName}] Could not destroy the container:`, error);
+				log.error("Could not destroy the container", { ...this.fields(state), error });
 			}
-			return this.finish(state, "the hard lifetime limit was reached");
+			return this.finish(state, "hard_limit");
 		}
 
 		try {
@@ -279,33 +366,70 @@ export class Runner extends DurableObject<Env> {
 		} catch (error) {
 			// Never let an unexpected error (for example a GitHub outage) end
 			// the supervision loop: log it and try again at the next heartbeat.
-			console.error(`[${state.runnerName}] Unexpected error, will retry:`, error);
+			log.error("Unexpected error; will retry", { ...this.fields(state), error });
 			await this.ctx.storage.setAlarm(Date.now() + HEARTBEAT_MS);
 		}
 	}
 
-	/** Phase "provisioning": register the runner and start the container. */
+	/** Phase "provisioning": get a slot, register the runner, start the container. */
 	private async provision(state: RunnerState): Promise<void> {
 		const now = Date.now();
 
 		// These checks come first so that they still apply when something
 		// below keeps failing.
 		if (await this.ctx.storage.get(CANCEL_REQUESTED_KEY)) {
-			return this.finish(state, "the job ended before a runner was started");
+			return this.finish(state, "cancelled");
 		}
-		if (state.attempts >= MAX_ATTEMPTS || now - state.createdAt > PROVISION_DEADLINE_MS) {
-			return this.finish(state, `gave up after ${state.attempts} failed attempts to start`);
+		if (
+			state.attempts >= MAX_ATTEMPTS ||
+			now - (state.slotAt ?? state.createdAt) > PROVISION_DEADLINE_MS + MAX_WAIT_MS
+		) {
+			return this.finish(state, "gave_up");
 		}
 
+		const config = loadConfig(this.env);
+
+		// --- Concurrency limit ----------------------------------------------
+		// Wait here, before registering anything with GitHub, until the
+		// Coordinator grants a slot. Waiting does not count as an attempt.
+		if (config.maxConcurrent > 0 && state.slotAt === undefined) {
+			const granted = await this.env.COORDINATOR.getByName(COORDINATOR_NAME).acquire(
+				state.runnerName,
+				config.maxConcurrent,
+			);
+			if (!granted) {
+				if (now - state.createdAt > MAX_WAIT_MS) return this.finish(state, "queue_timeout");
+				log.info("Waiting for a concurrency slot", {
+					...this.fields(state),
+					limit: config.maxConcurrent,
+					waitedMs: now - state.createdAt,
+				});
+				await this.ctx.storage.setAlarm(now + WAIT_POLL_MS);
+				return;
+			}
+			state.slotAt = now;
+			await this.ctx.storage.put(STATE_KEY, state);
+		}
+		if (now - (state.slotAt ?? state.createdAt) > PROVISION_DEADLINE_MS) {
+			return this.finish(state, "gave_up");
+		}
+
+		// --- Start the runner -----------------------------------------------
 		state.attempts += 1;
 		try {
-			const config = loadConfig(this.env);
 			const container = this.container();
 
 			// `container.running` can already be true here if a previous
 			// attempt started the container but crashed before saving that
 			// fact. In that case skip straight to supervising it.
 			if (!container.running) {
+				const image = container.images[state.image];
+				if (!image) {
+					throw new Error(
+						`The image "${state.image}" is not defined under containers[].images in wrangler.jsonc.`,
+					);
+				}
+
 				const github = this.github(config, state);
 				const { runnerId, jitConfig } = await github.createJitRunner(
 					state.runnerName,
@@ -316,14 +440,22 @@ export class Runner extends DurableObject<Env> {
 				state.runnerId = runnerId;
 				await this.ctx.storage.put(STATE_KEY, state);
 
+				// Egress filtering must be set up BEFORE the container starts:
+				// that is when Cloudflare creates the certificate file the
+				// container's startup script installs (see entrypoint.sh).
+				const restricted = config.egressAllowedHosts.length > 0;
+				if (restricted) await this.restrictEgress(container, config.egressAllowedHosts);
+
 				container.start({
-					// The image built from container/Dockerfile. The key
-					// "runner" matches `containers[].images` in wrangler.jsonc.
-					image: container.images.runner,
+					// One of the images built from container/Dockerfile; the
+					// names match `containers[].images` in wrangler.jsonc.
+					image,
 					instance: state.instance,
 					// CI jobs need the Internet (cloning, downloading
-					// dependencies, talking to GitHub). It is off by default.
-					enableInternet: true,
+					// dependencies, talking to GitHub). With egress filtering
+					// on, direct access stays off and only the intercepted
+					// hosts are reachable.
+					enableInternet: !restricted,
 					env: {
 						// The runner program reads its configuration from this
 						// variable (any `--flag` can be given to it as
@@ -350,20 +482,27 @@ export class Runner extends DurableObject<Env> {
 			state.startedAt = now;
 			await this.ctx.storage.put(STATE_KEY, state);
 			await this.ctx.storage.setAlarm(now + HEARTBEAT_MS);
-			console.log(
-				`[${state.runnerName}] Started a ${state.instance} container for job ` +
-					`"${state.jobName}" in ${state.owner}/${state.repo}.`,
-			);
+
+			const queueMs = now - state.createdAt;
+			log.info("Started a container", { ...this.fields(state), queueMs });
+			recordMetric(this.env, {
+				event: "started",
+				repo: `${state.owner}/${state.repo}`,
+				instance: state.instance,
+				image: state.image,
+				queueMs,
+				attempts: state.attempts,
+			});
 		} catch (error) {
 			// Typical causes: GitHub API errors (bad credentials, missing
 			// permissions, rate limits) and invalid start options. Retry with
 			// a growing delay.
 			const delay = retryDelayMs(state.attempts);
-			console.error(
-				`[${state.runnerName}] Attempt ${state.attempts} to start a runner failed; ` +
-					`retrying in ${delay / 1000}s:`,
+			log.error("Could not start a runner; will retry", {
+				...this.fields(state),
+				retryInMs: delay,
 				error,
-			);
+			});
 			await this.ctx.storage.put(STATE_KEY, state);
 			await this.ctx.storage.setAlarm(now + delay);
 		}
@@ -388,10 +527,10 @@ export class Runner extends DurableObject<Env> {
 				const status = await this.github(config, state).getRunnerStatus(state.runnerId);
 				if (status !== "gone") {
 					const delay = retryDelayMs(state.attempts);
-					console.warn(
-						`[${state.runnerName}] The container exited without running a job; ` +
-							`starting over in ${delay / 1000}s.`,
-					);
+					log.warn("The container exited without running a job; starting over", {
+						...this.fields(state),
+						retryInMs: delay,
+					});
 					// The old registration's JIT config is used up, so remove it;
 					// `provision` registers a fresh runner. Starting over counts
 					// against MAX_ATTEMPTS, so a broken image cannot loop forever.
@@ -404,15 +543,13 @@ export class Runner extends DurableObject<Env> {
 					return;
 				}
 			}
-			return this.finish(state, "the container exited");
+			return this.finish(state, "completed");
 		}
 
 		// --- Case 2: the container is running; enforce the limits ----------
-		if (now - startedAt >= config.maxJobMs) {
-			return this.stop(state, "the maximum job duration (MAX_JOB_MINUTES) was reached");
-		}
+		if (now - startedAt >= config.maxJobMs) return this.stop(state, "timeout");
 		if (completedAt && now - completedAt >= COMPLETION_GRACE_MS) {
-			return this.stop(state, "its job completed but the runner did not exit");
+			return this.stop(state, "lingering");
 		}
 
 		// Until we have seen the runner busy, it might be surplus: its job may
@@ -422,9 +559,7 @@ export class Runner extends DurableObject<Env> {
 			const status = state.runnerId
 				? await this.github(config, state).getRunnerStatus(state.runnerId)
 				: "gone";
-			if (status !== "busy") {
-				return this.stop(state, "the runner was idle and no job is waiting for it");
-			}
+			if (status !== "busy") return this.stop(state, "idle");
 			// Busy means it is working (possibly on a different job with the
 			// same labels). Remember that, so we stop asking GitHub.
 			state.sawBusy = true;
@@ -442,20 +577,37 @@ export class Runner extends DurableObject<Env> {
 	// Helpers
 	// -----------------------------------------------------------------------
 
+	/**
+	 * Limits the container's outbound traffic to the allowed hosts by routing
+	 * their HTTP and HTTPS requests through the EgressProxy class (egress.ts).
+	 */
+	private async restrictEgress(container: Container, allowed: string[]): Promise<void> {
+		// `ctx.exports` gives access to the classes exported by this Worker's
+		// entry module (src/index.ts). Calling one with `props` creates a
+		// handle whose requests arrive at that class with those props.
+		const exports = this.ctx.exports as unknown as {
+			EgressProxy: (options: { props: EgressProps }) => Fetcher;
+		};
+		const proxy = exports.EgressProxy({ props: { allowed } });
+		for (const host of allowed) {
+			await container.interceptOutboundHttp(host, proxy);
+			await container.interceptOutboundHttps(host, proxy);
+		}
+	}
+
 	/** Forcefully stops the container, then cleans up. */
-	private async stop(state: RunnerState, reason: string): Promise<void> {
-		console.warn(`[${state.runnerName}] Stopping the container: ${reason}.`);
+	private async stop(state: RunnerState, outcome: Outcome): Promise<void> {
 		// `destroy()` stops the container immediately (like SIGKILL). There is
 		// nothing worth saving inside: the disk is discarded anyway.
 		await this.container().destroy();
-		await this.finish(state, reason);
+		await this.finish(state, outcome);
 	}
 
 	/**
 	 * Final cleanup. Afterwards only a tombstone remains, and that is erased
 	 * a day later, at which point the object costs nothing.
 	 */
-	private async finish(state: RunnerState, reason: string): Promise<void> {
+	private async finish(state: RunnerState, outcome: Outcome): Promise<void> {
 		if (state.runnerId) {
 			try {
 				// Usually GitHub has already removed the registration (the
@@ -465,21 +617,49 @@ export class Runner extends DurableObject<Env> {
 			} catch (error) {
 				// Not fatal: GitHub removes offline ephemeral runners itself
 				// after a while.
-				console.warn(`[${state.runnerName}] Could not remove the runner registration:`, error);
+				log.warn("Could not remove the runner registration", { ...this.fields(state), error });
 			}
 		}
+
+		try {
+			// Give the concurrency slot (or the place in the queue) back. Safe
+			// to call even when this job never asked for one.
+			await this.env.COORDINATOR.getByName(COORDINATOR_NAME).release(state.runnerName);
+		} catch (error) {
+			// Not fatal: the Coordinator reclaims stale slots by itself.
+			log.warn("Could not release the concurrency slot", { ...this.fields(state), error });
+		}
+
 		await this.writeTombstone();
-		console.log(`[${state.runnerName}] Finished: ${reason}.`);
+
+		const now = Date.now();
+		const runMs = state.startedAt ? now - state.startedAt : 0;
+		// Outcomes that mean "a job may have been left without a runner" are
+		// logged as warnings so they stand out.
+		const normal = outcome === "completed" || outcome === "cancelled";
+		log[normal ? "info" : "warn"]("Finished", { ...this.fields(state), outcome, runMs });
+		recordMetric(this.env, {
+			event: "finished",
+			repo: `${state.owner}/${state.repo}`,
+			instance: state.instance,
+			image: state.image,
+			outcome,
+			runMs,
+			attempts: state.attempts,
+		});
 	}
 
 	/**
-	 * Erases everything about the job except the time it finished, and sets
-	 * an alarm to erase that too once TOMBSTONE_TTL_MS has passed.
+	 * Erases everything about the job except the time it finished (and how
+	 * often it has been recovered), and sets an alarm to erase that too once
+	 * TOMBSTONE_TTL_MS has passed.
 	 */
 	private async writeTombstone(): Promise<void> {
 		const now = Date.now();
+		const recoveries = await this.ctx.storage.get<number>(RECOVERIES_KEY);
 		await this.ctx.storage.deleteAll();
 		await this.ctx.storage.put(TOMBSTONE_KEY, now);
+		if (recoveries !== undefined) await this.ctx.storage.put(RECOVERIES_KEY, recoveries);
 		await this.ctx.storage.setAlarm(now + TOMBSTONE_TTL_MS);
 	}
 
@@ -498,7 +678,7 @@ export class Runner extends DurableObject<Env> {
 		// synchronously if no container was ever started, hence the wrapper.
 		this.monitoring = (async () => container.monitor())()
 			.catch((error: unknown) => {
-				console.warn("The container stopped with an error:", error);
+				log.warn("The container stopped with an error", { error });
 			})
 			.then(async () => {
 				this.monitoring = undefined;
@@ -508,7 +688,7 @@ export class Runner extends DurableObject<Env> {
 				}
 			})
 			.catch((error: unknown) => {
-				console.warn("Could not schedule cleanup after container exit:", error);
+				log.warn("Could not schedule cleanup after container exit", { error });
 			});
 
 		// `waitUntil` tells the runtime not to unload the object while this
@@ -536,5 +716,18 @@ export class Runner extends DurableObject<Env> {
 			{ owner: state.owner, repo: state.repo, installationId: state.installationId },
 			this.fetchImpl,
 		);
+	}
+
+	/** The fields that identify this job in every log line. */
+	private fields(state: RunnerState): Record<string, unknown> {
+		return {
+			runner: state.runnerName,
+			repo: `${state.owner}/${state.repo}`,
+			job: state.jobName,
+			jobId: state.jobId,
+			instance: state.instance,
+			image: state.image,
+			attempts: state.attempts,
+		};
 	}
 }

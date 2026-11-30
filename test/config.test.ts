@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { isOurRunnerName, loadConfig, matchJob, runnerNameForJob } from "../src/config";
+import {
+	hostAllowed,
+	isOurRunnerName,
+	loadConfig,
+	matchJob,
+	REQUIRED_EGRESS_HOSTS,
+	runnerNameForJob,
+} from "../src/config";
 import type { Env } from "../src/env";
 
 /** Builds an Env containing only the given vars. */
@@ -16,7 +23,30 @@ describe("loadConfig", () => {
 			maxJobMs: 360 * 60_000,
 			idleTimeoutMs: 5 * 60_000,
 			apiUrl: "https://api.github.com",
+			maxConcurrent: 20,
+			egressAllowedHosts: [],
 		});
+	});
+
+	it("parses the concurrency limit, allowing 0 for unlimited", () => {
+		expect(loadConfig(env({ MAX_CONCURRENT_RUNNERS: "0" })).maxConcurrent).toBe(0);
+		expect(loadConfig(env({ MAX_CONCURRENT_RUNNERS: "7" })).maxConcurrent).toBe(7);
+		expect(() => loadConfig(env({ MAX_CONCURRENT_RUNNERS: "-1" }))).toThrow(
+			/MAX_CONCURRENT_RUNNERS/,
+		);
+	});
+
+	it("adds the hosts GitHub needs to the egress allow-list", () => {
+		const config = loadConfig(env({ EGRESS_ALLOWED_HOSTS: " Registry.npmjs.org, github.com ," }));
+		expect(config.egressAllowedHosts).toEqual([...REQUIRED_EGRESS_HOSTS, "registry.npmjs.org"]);
+	});
+
+	it("rejects malformed or too many egress hosts", () => {
+		expect(() => loadConfig(env({ EGRESS_ALLOWED_HOSTS: "https://example.com" }))).toThrow(
+			/EGRESS_ALLOWED_HOSTS/,
+		);
+		const many = Array.from({ length: 40 }, (_, i) => `h${i}.example.com`).join(",");
+		expect(() => loadConfig(env({ EGRESS_ALLOWED_HOSTS: many }))).toThrow(/too many hosts/);
 	});
 
 	it("normalises values", () => {
@@ -41,6 +71,8 @@ describe("loadConfig", () => {
 			maxJobMs: 30 * 60_000,
 			idleTimeoutMs: 2 * 60_000,
 			apiUrl: "https://ghe.example.com/api/v3",
+			maxConcurrent: 20,
+			egressAllowedHosts: [],
 		});
 	});
 
@@ -64,6 +96,7 @@ describe("matchJob", () => {
 	it("matches the bare label with the default size", () => {
 		expect(matchJob(config, ["ember"])).toEqual({
 			instance: "standard-2",
+			image: "runner",
 			runnerLabels: ["self-hosted", "linux", "x64", "ember"],
 		});
 	});
@@ -71,9 +104,22 @@ describe("matchJob", () => {
 	it("matches a size-specific label", () => {
 		expect(matchJob(config, ["ember-standard-4"])).toEqual({
 			instance: "standard-4",
+			image: "runner",
 			runnerLabels: ["self-hosted", "linux", "x64", "ember-standard-4"],
 		});
 		expect(matchJob(config, ["ember-basic"])?.instance).toBe("basic");
+	});
+
+	it("selects the Docker image for -docker labels", () => {
+		expect(matchJob(config, ["ember-docker"])).toEqual({
+			instance: "standard-2",
+			image: "runner-docker",
+			runnerLabels: ["self-hosted", "linux", "x64", "ember-docker"],
+		});
+		expect(matchJob(config, ["ember-standard-4-docker"])).toMatchObject({
+			instance: "standard-4",
+			image: "runner-docker",
+		});
 	});
 
 	it("ignores case and allows the generic labels", () => {
@@ -90,6 +136,10 @@ describe("matchJob", () => {
 		[["ember", "ember-standard-4"]],
 		[["ember-huge"]],
 		[["ember-lite"]],
+		[["ember-docker-docker"]],
+		[["ember-huge-docker"]],
+		[["ember-"]],
+		[["ember--docker"]],
 		[["emberx"]],
 		[["ember", "arm64"]],
 		[[]],
@@ -111,5 +161,24 @@ describe("runner names", () => {
 		expect(isOurRunnerName(config, "ember-")).toBe(false);
 		expect(isOurRunnerName(config, "ember-abc")).toBe(false);
 		expect(isOurRunnerName(config, "GitHub Actions 12")).toBe(false);
+	});
+});
+
+describe("hostAllowed", () => {
+	const patterns = ["github.com", "*.github.com", "*.blob.core.windows.net"];
+
+	it("matches exact names and wildcards, ignoring case", () => {
+		expect(hostAllowed("github.com", patterns)).toBe(true);
+		expect(hostAllowed("API.GitHub.com", patterns)).toBe(true);
+		expect(hostAllowed("a.b.github.com", patterns)).toBe(true);
+		expect(hostAllowed("x.blob.core.windows.net", patterns)).toBe(true);
+	});
+
+	it("rejects look-alikes", () => {
+		expect(hostAllowed("evilgithub.com", patterns)).toBe(false);
+		expect(hostAllowed("github.com.evil.example", patterns)).toBe(false);
+		expect(hostAllowed("githubXcom", patterns)).toBe(false);
+		expect(hostAllowed("blob.core.windows.net", patterns)).toBe(false);
+		expect(hostAllowed("anything", [])).toBe(false);
 	});
 });

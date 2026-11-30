@@ -20,6 +20,8 @@ Nothing runs (and nothing is billed) while no jobs are queued.
 - [Using it in workflows](#using-it-in-workflows)
 - [Configuration reference](#configuration-reference)
 - [Customising the runner image](#customising-the-runner-image)
+- [Observability](#observability)
+- [Deploying from GitHub Actions](#deploying-from-github-actions)
 - [Limitations](#limitations)
 - [Security](#security)
 - [Cost](#cost)
@@ -85,6 +87,17 @@ The Durable Object also acts as a supervisor. Once a minute it checks its
 container and stops it if the job was cancelled, if the runner sat idle, or if
 the job exceeded the maximum duration.
 
+Two more pieces keep the system safe and self-healing:
+
+- **A concurrency limit.** Before starting a container, each job asks a
+  shared *Coordinator* object for a slot. At most `MAX_CONCURRENT_RUNNERS`
+  (20 by default) run at once; further jobs wait in line, first come, first
+  served, and start the moment a slot frees up. This bounds your bill even if
+  a workflow queues hundreds of jobs.
+- **Reconciliation.** GitHub sends each webhook once and does not retry. So
+  every 5 minutes the Worker also asks GitHub which jobs are queued in
+  recently active repositories, and starts a runner for any that has none.
+
 ## What you need
 
 | Requirement | Why |
@@ -115,7 +128,8 @@ npm install
 npx wrangler login
 
 # Builds the runner image with Docker, uploads it, and deploys the Worker.
-# The first build downloads about 1.5 GB and can take several minutes.
+# The first build downloads about 1.5 GB and builds two images; it can take
+# ten minutes or more. Later builds reuse cached layers and are much faster.
 npm run deploy
 ```
 
@@ -170,8 +184,8 @@ trying Ember on a single repository.
    | `org` | Repository permissions | **Actions** | Read-only |
    | | Organization permissions | **Self-hosted runners** | Read and write |
 
-   *Actions* lets the App receive job events. The other permission lets it
-   register runners. See [`RUNNER_SCOPE`](#configuration-reference) for how to
+   *Actions* lets the App receive job events and list queued jobs (for
+   reconciliation). The other permission lets it register runners. See [`RUNNER_SCOPE`](#configuration-reference) for how to
    choose; if unsure, keep `repo`.
 4. Under **Subscribe to events**, check **Workflow job**. (The checkbox only
    appears after the *Actions* permission is set.)
@@ -204,6 +218,7 @@ it again.
 1. Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new):
    - **Repository access**: only the repositories that should use Ember.
    - **Repository permissions → Administration**: Read and write.
+   - **Repository permissions → Actions**: Read-only.
    - Pick an expiry date and put a reminder in your calendar; jobs will stop
      being picked up when the token expires.
 2. In the repository, open **Settings → Webhooks → Add webhook**:
@@ -276,14 +291,36 @@ npx wrangler tail
 The runner image takes up roughly 2 GB of the disk. `basic` is only suitable
 for very light jobs such as linting a small project.
 
+### Jobs that need Docker
+
+Add `-docker` to the label to get a machine with a running Docker daemon:
+
+```yaml
+runs-on: ember-docker              # default size, with Docker
+runs-on: ember-standard-4-docker   # a chosen size, with Docker
+```
+
+Use it for `docker build`, `docker compose`, `services:`, `container:` jobs
+and Docker-based actions. It uses a second, larger image (about 0.5 GB more),
+which is why it is opt-in: jobs that do not need Docker start from the
+smaller one. `basic` is too small for Docker; use `standard-1` or larger.
+
+> Cloudflare [documents Docker-in-Docker](https://developers.cloudflare.com/containers/faq/)
+> as supported for the container policy Ember uses, and the image was tested
+> locally (daemon start-up, nested containers, user-defined networks, buildx,
+> compose). It has not yet been exercised on Cloudflare itself, so try it on
+> a non-critical workflow first.
+
 ### Label rules
 
-Ember picks up a job when its `runs-on` contains exactly one Ember label and,
+An Ember label is `ember`, optionally followed by a size, optionally followed
+by `-docker`. Ember picks up a job when its `runs-on` contains exactly one Ember label and,
 optionally, the generic labels `self-hosted`, `linux` and `x64`:
 
 ```yaml
 runs-on: ember                              # yes
 runs-on: ember-standard-4                   # yes
+runs-on: ember-docker                       # yes
 runs-on: [self-hosted, linux, x64, ember]   # yes
 runs-on: [ember, gpu]                       # no: "gpu" is not a label Ember provides
 runs-on: ubuntu-latest                      # no: GitHub-hosted
@@ -314,6 +351,8 @@ Edit the value, then run `npm run deploy`.
 | `ALLOWED_OWNERS` | *(empty)* | Comma-separated GitHub user or organization names whose jobs are accepted. Empty accepts any correctly signed webhook. Recommended as a second line of defence. |
 | `MAX_JOB_MINUTES` | `360` | Hard limit on a job's lifetime. The container is destroyed when it is reached. Cannot exceed 360, a Cloudflare limit. |
 | `IDLE_TIMEOUT_MINUTES` | `5` | A runner that has received no job after this long is shut down. |
+| `MAX_CONCURRENT_RUNNERS` | `20` | The most containers running at once, across all repositories. Extra jobs wait in line (for up to 6 hours). Your cost guardrail. `0` removes the limit. |
+| `EGRESS_ALLOWED_HOSTS` | *(empty)* | Optional. Comma-separated hosts that jobs may reach; everything else is blocked. See [Restricting what jobs can reach](#restricting-what-jobs-can-reach). |
 | `GITHUB_API_URL` | `https://api.github.com` | Change only for GitHub Enterprise Server (`https://HOST/api/v3`). |
 
 ### Secrets
@@ -330,19 +369,23 @@ Set with `npx wrangler secret put NAME`. List them with `npx wrangler secret lis
 ## Customising the runner image
 
 The image is defined in [`container/Dockerfile`](container/Dockerfile). It is
-based on GitHub's official runner image (Ubuntu 24.04) with common build tools
-added: a C/C++ toolchain, Python 3, git and git-lfs, and archive utilities.
+Ubuntu 24.04 with the GitHub Actions runner (copied from GitHub's official
+runner image) and common build tools: a C/C++ toolchain, Python 3, git and
+git-lfs, curl, jq and archive utilities. The same file builds two images: the
+standard one (about 1.7 GB) and the `-docker` one, which adds the Docker
+engine (about 2.3 GB). Image size is the main factor in how fast a job's
+machine starts, so add only what most of your jobs need.
 
 To pre-install more software, so that jobs do not have to download it every
 time, add it to the `apt-get install` list or add further `RUN` lines, then run
 `npm run deploy`. Jobs already running finish on the old image; new jobs use
 the new one.
 
-**Keep the runner version current.** The first line of the Dockerfile pins the
-runner version:
+**Keep the runner version current.** The first `FROM` line of the Dockerfile
+pins the runner version (and, after the `@`, the exact image contents):
 
 ```dockerfile
-FROM ghcr.io/actions/actions-runner:2.338.2
+FROM ghcr.io/actions/actions-runner:2.338.2@sha256:... AS upstream
 ```
 
 GitHub eventually refuses to send jobs to runners that are too far behind the
@@ -350,18 +393,132 @@ GitHub eventually refuses to send jobs to runners that are too far behind the
 [Dependabot configuration](.github/dependabot.yml) opens a pull request when a
 new version is published; merge it and redeploy.
 
+## Observability
+
+### Logs
+
+Every log line is a structured object, so you can filter and group by field
+in the Cloudflare dashboard (your Worker → **Observability**) instead of
+searching text. `npx wrangler tail` streams the same lines live.
+
+| Field | Meaning |
+| --- | --- |
+| `level` | `info`, `warn` or `error`. Filter on `warn` and `error` to see only problems. |
+| `message` | What happened, e.g. `Started a container`, `Finished`. |
+| `runner` | The runner name, e.g. `ember-123456`. Follows one job end to end. |
+| `repo`, `job`, `jobId` | Which job. |
+| `instance`, `image` | Machine size and image. |
+| `outcome` | On `Finished`: why the job ended (table below). |
+| `queueMs`, `runMs` | Time from webhook to container start; time the container ran. |
+| `error` | On failures: the error's name, message and stack trace. |
+
+| `outcome` | Meaning |
+| --- | --- |
+| `completed` | The runner exited after its job. The normal case. |
+| `cancelled` | The job ended before a runner was started for it. |
+| `idle` | The runner got no job within `IDLE_TIMEOUT_MINUTES` and was stopped. |
+| `timeout` | `MAX_JOB_MINUTES` was reached; the container was destroyed. |
+| `lingering` | The job completed but the runner did not exit; it was destroyed. |
+| `gave_up` | The runner could not be started after 5 attempts. |
+| `queue_timeout` | No concurrency slot became free within 6 hours. |
+| `hard_limit` | The absolute lifetime limit was hit. Indicates a bug or outage. |
+
+### Metrics
+
+Each job writes two data points to the Workers Analytics Engine dataset
+`ember_jobs`: one when its container starts and one when it finishes.
+
+| Column | Content |
+| --- | --- |
+| `index1` | Repository (`owner/repo`) |
+| `blob1` | Event: `started` or `finished` |
+| `blob2` | Repository |
+| `blob3` | Machine size |
+| `blob4` | Image (`runner` or `runner-docker`) |
+| `blob5` | Outcome (on `finished`) |
+| `double1` | Milliseconds from webhook to container start (on `started`) |
+| `double2` | Milliseconds the container ran (on `finished`) |
+| `double3` | Attempts needed to start the runner |
+
+Query them with the [Analytics Engine SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/),
+or chart them in Grafana. For example, jobs and compute minutes per
+repository over the last week:
+
+```sql
+SELECT
+  blob2 AS repo,
+  blob3 AS size,
+  SUM(_sample_interval) AS jobs,
+  SUM(_sample_interval * double2) / 60000 AS minutes
+FROM ember_jobs
+WHERE blob1 = 'finished' AND timestamp > NOW() - INTERVAL '7' DAY
+GROUP BY repo, size
+ORDER BY minutes DESC
+```
+
+And how long jobs wait for a machine, which tells you whether
+`MAX_CONCURRENT_RUNNERS` is too low:
+
+```sql
+SELECT
+  toStartOfInterval(timestamp, INTERVAL '1' HOUR) AS hour,
+  quantileExactWeighted(0.5)(double1, _sample_interval) / 1000 AS median_wait_seconds,
+  quantileExactWeighted(0.95)(double1, _sample_interval) / 1000 AS p95_wait_seconds
+FROM ember_jobs
+WHERE blob1 = 'started' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY hour
+ORDER BY hour
+```
+
+The dataset is created automatically the first time a job runs. Metrics are optional: delete the `analytics_engine_datasets` block from
+`wrangler.jsonc` and Ember simply stops recording them.
+
+## Deploying from GitHub Actions
+
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) deploys on every
+push to `main`: it runs the checks, deploys a **staging** copy, then waits for
+approval before deploying **production**. It is switched off until you set it
+up:
+
+1. Create a Cloudflare API token (**My Profile → API Tokens → Create
+   Token**). Start from the *Edit Cloudflare Workers* template. If a deploy
+   later reports a missing permission, for example for Containers, add the
+   one the error names.
+2. In the repository's **Settings → Secrets and variables → Actions**:
+   - secret `CLOUDFLARE_API_TOKEN`: the token;
+   - secret `CLOUDFLARE_ACCOUNT_ID`: your account ID (shown by
+     `npx wrangler whoami`);
+   - variable `DEPLOY_ENABLED`: `true`.
+3. In **Settings → Environments**, create `staging` and `production`. On
+   `production`, add yourself under **Required reviewers** to get the approval
+   step.
+
+Staging is the same code deployed as a separate Worker named `ember-staging`,
+with its own containers and storage, answering to `runs-on: ember-staging`. It
+needs its own secrets and its own GitHub App or webhook, pointing at the
+staging URL:
+
+```sh
+npx wrangler secret put GITHUB_WEBHOOK_SECRET --name ember-staging
+npx wrangler secret put GITHUB_APP_ID --name ember-staging
+npx wrangler secret put GITHUB_APP_PRIVATE_KEY --name ember-staging < staging-key.pem
+```
+
+A typical check after a staging deploy is a small workflow with
+`runs-on: ember-staging` in a test repository.
+
 ## Limitations
 
-- **No Docker inside jobs.** The image has no Docker daemon, so `container:`
-  jobs, `services:`, Docker-based actions and `docker build` steps do not
-  work. JavaScript and composite actions, which are the large majority, work
-  normally.
+- **Docker needs the `-docker` label.** The standard image has no Docker
+  daemon. See [Jobs that need Docker](#jobs-that-need-docker).
 - **Linux x64 only.** Cloudflare Containers run `linux/amd64` images.
 - **Six hours at most** per job, and at most 4 vCPU, 12 GiB of memory and
   20 GB of disk per machine (Cloudflare's default account limits; Cloudflare
   can raise them on request).
 - **Nothing persists between jobs.** This is by design. Use `actions/cache`
   for dependencies.
+- **Waiting jobs give up after 6 hours.** A job that cannot get a
+  concurrency slot within 6 hours is abandoned and stays queued on GitHub.
 - **Start-up delay.** Expect a job to begin roughly 10 to 30 seconds after it
   is queued: the webhook, the container start and the runner's registration
   all take a few seconds.
@@ -391,11 +548,70 @@ new version is published; merge it and redeploy.
 - **Narrow tokens.** With a GitHub App, each access token Ember requests is
   limited to runner management, and for repository-level runners to the one
   repository whose job is starting. It expires within an hour.
-- **Pinned base image.** The Dockerfile pins GitHub's runner image by digest,
-  so its contents cannot change underneath you between builds.
+- **Pinned dependencies.** The Dockerfile pins its base images by digest and
+  this project's workflows pin actions by commit, so their contents cannot
+  change underneath you between builds.
 - **Secrets** live in Cloudflare's secret store, never in this repository.
   The runner configuration is passed to the container in memory and is not
   written to storage or logs.
+
+### Restricting what jobs can reach
+
+By default a job can connect to any server on the Internet, like on
+GitHub-hosted runners. If a dependency or a pull request turns out to be
+malicious, that is how stolen secrets leave. Setting `EGRESS_ALLOWED_HOSTS`
+closes the door:
+
+```jsonc
+// wrangler.jsonc
+"EGRESS_ALLOWED_HOSTS": "registry.npmjs.org,*.pypi.org,files.pythonhosted.org"
+```
+
+Containers then start with no direct Internet access. HTTP and HTTPS requests
+to the listed hosts, and to the GitHub hosts every runner needs (`github.com`,
+`*.github.com`, `*.githubusercontent.com`, `*.blob.core.windows.net`,
+`ghcr.io`), pass through the Worker; nothing else leaves, and other host names
+do not even resolve. `*` matches any characters.
+
+Know the trade-offs before enabling it:
+
+- Only HTTP and HTTPS work. Git over SSH, databases and other protocols are
+  blocked.
+- At most 32 hosts in total, including the 5 built-in ones.
+- A single upload request is limited to 100 MiB (a Cloudflare limit). Tools
+  that upload in chunks, as GitHub's artifact and cache actions do, are not
+  affected.
+- HTTPS is inspected using a certificate that exists only inside that
+  container; the image's start-up script installs it. Tools that ignore the
+  system certificate store may need to be pointed at
+  `/etc/ssl/certs/ca-certificates.crt`.
+- Expect to iterate: run your workflows, look for blocked hosts in the job
+  output, and add them.
+
+> The filter was verified in local development (interception is registered
+> and the container trusts the certificate), but has not yet carried a real
+> job's traffic on Cloudflare. Enable it on a test repository first.
+
+### Restricting who can reach the webhook
+
+The signature check already rejects forged requests. For a second layer, you
+can let Cloudflare drop everything that does not come from GitHub's servers
+before it reaches the Worker. This needs a domain on your Cloudflare account:
+
+1. In `wrangler.jsonc`, uncomment `workers_dev` and `routes`, set your host
+   name, and deploy. Update the webhook URL on GitHub to the new host.
+2. In the Cloudflare dashboard, open **Manage Account → Configurations →
+   Lists** and create an IP list named `github_hooks` containing the ranges
+   under `"hooks"` at <https://api.github.com/meta>.
+3. In your domain's **Security → WAF → Custom rules**, create a rule with the
+   action **Block** and the expression:
+
+   ```text
+   (http.host eq "ember.example.com" and not ip.src in $github_hooks)
+   ```
+
+GitHub changes these ranges occasionally; revisit the list if deliveries
+start failing with a Cloudflare block page.
 
 ## Cost
 
@@ -416,6 +632,11 @@ disk    12 GB x 600 s x $0.00000007  = $0.0005
                                 total ≈ $0.02
 ```
 
+`MAX_CONCURRENT_RUNNERS` caps how many machines can run at once, and so the
+most you can be charged per hour. With the defaults (20 machines of up to
+`standard-4` size) the ceiling is roughly $8 per hour at the rates above;
+lower the limit if that is more than you want to risk.
+
 The Worker and Durable Object requests involved are negligible by comparison.
 Check [Cloudflare's pricing page](https://developers.cloudflare.com/containers/platform/pricing/)
 for current rates and included usage. Note that runner logs are sent to
@@ -429,8 +650,9 @@ Two places tell you almost everything:
 - **GitHub's delivery log** (see [step 4](#4-check-that-github-can-reach-the-worker))
   shows each webhook and the Worker's response to it, including the reason
   when a job was ignored.
-- **`npx wrangler tail`** streams the Worker's live logs. Lines are prefixed
-  with the runner name, for example `[ember-123456]`. The same logs are in the
+- **`npx wrangler tail`** streams the Worker's live logs. Each line carries a
+  `runner` field, for example `ember-123456`, that follows one job from start
+  to finish; see [Observability](#observability). The same logs are in the
   Cloudflare dashboard under your Worker's **Observability** tab.
 
 | Symptom | Likely cause and fix |
@@ -443,6 +665,10 @@ Two places tell you almost everything:
 | Logs say "did not include an installation ID" | You set GitHub App secrets but the webhook is a plain repository webhook. Use the App's own webhook, or switch to Option B's `GITHUB_TOKEN`. |
 | Logs say "container exited without running a job" repeatedly | The runner could not start. Common causes: the runner version in the Dockerfile is too old, or a Dockerfile change broke the image. Test with `docker build container`. |
 | Job fails midway with "The runner has received a shutdown signal" or lost communication | The job hit `MAX_JOB_MINUTES`, ran out of memory or disk for its machine size, or the host was restarted. Try a larger size. |
+| Logs say "Waiting for a concurrency slot" | `MAX_CONCURRENT_RUNNERS` machines are busy; the job starts when one finishes. Raise the limit if this happens often. |
+| A job started several minutes late, logs say "Reconciliation started a runner" | Its webhook was lost and the 5-minute sweep recovered it. Occasional occurrences are expected; frequent ones mean deliveries are failing, so check GitHub's delivery log. |
+| Deploy fails mentioning Analytics Engine | The dataset is normally created automatically on first use. If your account or API token cannot use Analytics Engine, delete the `analytics_engine_datasets` block; Ember works without metrics. |
+| `docker: command not found` in a job | The job uses the standard image. Use a `-docker` label. |
 | Job stays "Queued" although the delivery shows `202` | Check `wrangler tail` for errors. Also confirm the runner group allows the repository (organizations: **Settings → Actions → Runner groups**). |
 
 ## Local development
@@ -483,13 +709,18 @@ src/
   index.ts                Worker entry point: routes requests
   webhook.ts              Verifies and interprets GitHub webhooks
   runner.ts               Durable Object: starts and supervises one job's container
+  coordinator.ts          Durable Object: concurrency limit, list of active repositories
+  reconcile.ts            Scheduled sweep for queued jobs that have no runner
+  egress.ts               Optional filter for the containers' outbound traffic
   github.ts               The few GitHub API calls Ember makes
   crypto.ts               Webhook signature check and GitHub App token signing
   config.ts               Reads settings; decides which jobs are Ember's
+  log.ts                  Structured logs and metrics
   env.ts                  Types for settings, secrets and bindings
 container/
-  Dockerfile              The image each job runs in
-  entrypoint.sh           Starts the GitHub Actions runner inside the container
+  Dockerfile              The image each job runs in (two variants)
+  entrypoint.sh           Prepares the machine and starts the runner
 test/                     Unit tests (run with `npm test`)
 examples/workflow.yml     A workflow to copy into your own repositories
+.github/workflows/        This project's own CI and its staged deploy pipeline
 ```

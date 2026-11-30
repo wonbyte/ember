@@ -51,6 +51,31 @@ export const GENERIC_LABELS = ["self-hosted", "linux", "x64"] as const;
  */
 export const MAX_JOB_MINUTES_LIMIT = 360;
 
+/**
+ * Hosts a GitHub Actions runner must reach to do its job: receive work,
+ * download actions, upload logs, artifacts and caches. They are always
+ * allowed when egress filtering is on, in addition to EGRESS_ALLOWED_HOSTS.
+ * `*` matches any sequence of characters, including dots.
+ *
+ * Based on GitHub's list of self-hosted runner network requirements.
+ */
+export const REQUIRED_EGRESS_HOSTS = [
+	"github.com",
+	"*.github.com",
+	"*.githubusercontent.com",
+	"*.blob.core.windows.net",
+	"ghcr.io",
+] as const;
+
+/**
+ * Cloudflare allows 64 intercepted hostnames per container. Each allowed
+ * host is intercepted twice (HTTP and HTTPS), leaving room for 32 hosts.
+ */
+export const MAX_EGRESS_HOSTS = 32;
+
+/** The names of the images defined in wrangler.jsonc. */
+export type ImageName = "runner" | "runner-docker";
+
 /** Validated, typed settings used by the rest of the code. */
 export interface Config {
 	/** Lower-cased base label, e.g. "ember". */
@@ -69,6 +94,13 @@ export interface Config {
 	idleTimeoutMs: number;
 	/** GitHub REST API base URL without a trailing slash. */
 	apiUrl: string;
+	/** Most runners allowed at the same time; 0 means no limit. */
+	maxConcurrent: number;
+	/**
+	 * When non-empty, containers may reach only these host patterns (which
+	 * already include {@link REQUIRED_EGRESS_HOSTS}). Empty = unrestricted.
+	 */
+	egressAllowedHosts: string[];
 }
 
 /** Thrown when a setting in wrangler.jsonc has an invalid value. */
@@ -81,14 +113,64 @@ export function isInstanceType(value: string): value is InstanceType {
 	return (INSTANCE_TYPES as readonly string[]).includes(value);
 }
 
-/** Parses a positive whole number from a var, or throws a helpful error. */
-function positiveInteger(name: string, raw: string | undefined, fallback: number): number {
+/** Parses a whole number of at least `minimum` from a var, or throws. */
+function integer(name: string, raw: string | undefined, fallback: number, minimum: number): number {
 	if (raw === undefined || raw.trim() === "") return fallback;
 	const value = Number(raw);
-	if (!Number.isInteger(value) || value <= 0) {
-		throw new ConfigError(`${name} must be a positive whole number, got "${raw}".`);
+	if (!Number.isInteger(value) || value < minimum) {
+		const kind = minimum > 0 ? "a positive whole number" : "a whole number, 0 or greater";
+		throw new ConfigError(`${name} must be ${kind}, got "${raw}".`);
 	}
 	return value;
+}
+
+/** Parses a positive whole number from a var, or throws a helpful error. */
+function positiveInteger(name: string, raw: string | undefined, fallback: number): number {
+	return integer(name, raw, fallback, 1);
+}
+
+/** Parses EGRESS_ALLOWED_HOSTS into the full list of allowed patterns. */
+function egressHosts(raw: string | undefined): string[] {
+	const extra = (raw ?? "")
+		.split(",")
+		.map((host) => host.trim().toLowerCase())
+		.filter((host) => host !== "");
+	// Empty means "do not filter egress at all".
+	if (extra.length === 0) return [];
+
+	for (const host of extra) {
+		// Host names only: letters, digits, dots, hyphens, and `*` wildcards.
+		if (!/^[a-z0-9*.-]+$/.test(host)) {
+			throw new ConfigError(
+				`EGRESS_ALLOWED_HOSTS entries must be host names such as "registry.npmjs.org" or ` +
+					`"*.example.com" (no scheme, port or path), got "${host}".`,
+			);
+		}
+	}
+	// A Set removes duplicates, including repeats of the required hosts.
+	const all = [...new Set([...REQUIRED_EGRESS_HOSTS, ...extra])];
+	if (all.length > MAX_EGRESS_HOSTS) {
+		throw new ConfigError(
+			`EGRESS_ALLOWED_HOSTS allows too many hosts: ${all.length} including the ` +
+				`${REQUIRED_EGRESS_HOSTS.length} built-in ones; the limit is ${MAX_EGRESS_HOSTS}.`,
+		);
+	}
+	return all;
+}
+
+/**
+ * Does `hostname` match one of the allowed patterns? `*` in a pattern
+ * matches any sequence of characters, so "*.example.com" matches
+ * "a.example.com" and "a.b.example.com" but not "example.com".
+ */
+export function hostAllowed(hostname: string, patterns: readonly string[]): boolean {
+	const host = hostname.toLowerCase();
+	return patterns.some((pattern) => {
+		// Turn the pattern into a regular expression: escape everything that
+		// is special in a regex, then replace each `*` with "anything".
+		const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+		return new RegExp(`^${escaped}$`).test(host);
+	});
 }
 
 /**
@@ -140,6 +222,8 @@ export function loadConfig(env: Env): Config {
 		idleTimeoutMs:
 			positiveInteger("IDLE_TIMEOUT_MINUTES", env.IDLE_TIMEOUT_MINUTES, 5) * 60_000,
 		apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").trim().replace(/\/+$/, ""),
+		maxConcurrent: integer("MAX_CONCURRENT_RUNNERS", env.MAX_CONCURRENT_RUNNERS, 20, 0),
+		egressAllowedHosts: egressHosts(env.EGRESS_ALLOWED_HOSTS),
 	};
 }
 
@@ -147,6 +231,8 @@ export function loadConfig(env: Env): Config {
 export interface JobMatch {
 	/** The machine size to start for this job. */
 	instance: InstanceType;
+	/** Which image to start: with or without a Docker daemon. */
+	image: ImageName;
 	/**
 	 * The labels to register the runner with. GitHub gives a job only to a
 	 * runner that has every label the job asks for, so this list contains the
@@ -159,10 +245,13 @@ export interface JobMatch {
  * Decides whether a job is meant for us, based on its `runs-on` labels.
  *
  * A job matches when its labels contain exactly one Ember label and nothing
- * else except the generic self-hosted labels:
+ * else except the generic self-hosted labels. The Ember label has the form
+ * `<label>[-<size>][-docker]`:
  *
  * - `runs-on: ember`                        -> default machine size
  * - `runs-on: ember-standard-4`             -> a "standard-4" machine
+ * - `runs-on: ember-docker`                 -> default size, with Docker
+ * - `runs-on: ember-standard-4-docker`      -> "standard-4", with Docker
  * - `runs-on: [self-hosted, linux, ember]`  -> default machine size
  * - `runs-on: ubuntu-latest`                -> not ours (GitHub-hosted)
  * - `runs-on: [ember, gpu]`                 -> not ours ("gpu" is unknown, and
@@ -172,31 +261,43 @@ export interface JobMatch {
  * @returns The match, or `null` when the job should be ignored.
  */
 export function matchJob(config: Config, labels: readonly string[]): JobMatch | null {
-	let instance: InstanceType | undefined;
-	let emberLabel: string | undefined;
+	let match: JobMatch | undefined;
 
 	for (const raw of labels) {
 		const label = raw.trim().toLowerCase();
 		if ((GENERIC_LABELS as readonly string[]).includes(label)) continue;
 
-		// Work out which machine size, if any, this label selects.
-		let selected: InstanceType | undefined;
-		if (label === config.label) {
-			selected = config.defaultInstance;
-		} else if (label.startsWith(`${config.label}-`)) {
-			const suffix = label.slice(config.label.length + 1);
-			if (isInstanceType(suffix)) selected = suffix;
-		}
-
 		// An unknown label, or a second Ember label, means the job is not
 		// something one of our runners could satisfy.
-		if (!selected || emberLabel !== undefined) return null;
-		instance = selected;
-		emberLabel = label;
+		const parsed = parseEmberLabel(config, label);
+		if (!parsed || match) return null;
+		match = { ...parsed, runnerLabels: [...GENERIC_LABELS, label] };
 	}
 
-	if (!instance || !emberLabel) return null;
-	return { instance, runnerLabels: [...GENERIC_LABELS, emberLabel] };
+	return match ?? null;
+}
+
+/** Splits one label into machine size and image, or returns undefined. */
+function parseEmberLabel(
+	config: Config,
+	label: string,
+): Pick<JobMatch, "instance" | "image"> | undefined {
+	// The bare label: default size, no Docker.
+	if (label === config.label) return { instance: config.defaultInstance, image: "runner" };
+
+	const prefix = `${config.label}-`;
+	if (!label.startsWith(prefix)) return undefined;
+
+	// What follows the base label: "standard-4", "docker" or
+	// "standard-4-docker". Anything else (including nothing) is rejected.
+	const rest = label.slice(prefix.length);
+	if (rest === "docker") return { instance: config.defaultInstance, image: "runner-docker" };
+
+	const suffix = "-docker";
+	const docker = rest.endsWith(suffix);
+	const size = docker ? rest.slice(0, -suffix.length) : rest;
+	if (!isInstanceType(size)) return undefined;
+	return { instance: size, image: docker ? "runner-docker" : "runner" };
 }
 
 /** The runner (and Durable Object) name for a job, e.g. "ember-123456". */

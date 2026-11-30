@@ -78,7 +78,7 @@ describe("GitHubClient", () => {
 		// The token is limited to runner management on the one repository.
 		expect(requests[0]?.body).toEqual({
 			repositories: ["ember"],
-			permissions: { administration: "write" },
+			permissions: { administration: "write", actions: "read" },
 		});
 		// Every request carries a timeout.
 		expect(requests.every((r) => r.signal instanceof AbortSignal)).toBe(true);
@@ -97,7 +97,7 @@ describe("GitHubClient", () => {
 		]);
 		await new GitHubClient(loadConfig(env), env, target, fetchImpl).getRunnerStatus(1);
 		expect(requests[0]?.body).toEqual({
-			permissions: { organization_self_hosted_runners: "write" },
+			permissions: { organization_self_hosted_runners: "write", actions: "read" },
 		});
 	});
 
@@ -158,5 +158,34 @@ describe("GitHubClient", () => {
 		expect(error).toBeInstanceOf(GitHubError);
 		expect((error as GitHubError).status).toBe(403);
 		expect((error as GitHubError).message).toMatch(/Self-hosted runners: Read and write/);
+	});
+
+	it("lists queued jobs across unfinished runs", async () => {
+		const env = { GITHUB_TOKEN: "pat" } as Env;
+		const job = (id: number, status: string) => ({
+			id,
+			name: `job-${id}`,
+			status,
+			labels: ["ember"],
+			created_at: "2026-01-01T00:00:00Z",
+		});
+		const { requests, fetchImpl } = scripted([
+			Response.json({ workflow_runs: [{ id: 1 }] }),
+			Response.json({ workflow_runs: [{ id: 2 }, { id: 1 }] }),
+			Response.json({ jobs: [job(11, "queued"), job(12, "in_progress")] }),
+			Response.json({ jobs: [job(21, "completed"), job(22, "queued")] }),
+		]);
+		const client = new GitHubClient(loadConfig(env), env, target, fetchImpl);
+
+		expect(await client.listQueuedJobs()).toEqual([
+			{ id: 11, name: "job-11", labels: ["ember"], createdAt: Date.UTC(2026, 0, 1) },
+			{ id: 22, name: "job-22", labels: ["ember"], createdAt: Date.UTC(2026, 0, 1) },
+		]);
+		expect(requests.map((r) => new URL(r.url).pathname + new URL(r.url).search)).toEqual([
+			"/repos/wonbyte/ember/actions/runs?status=queued&per_page=10",
+			"/repos/wonbyte/ember/actions/runs?status=in_progress&per_page=10",
+			"/repos/wonbyte/ember/actions/runs/1/jobs?filter=latest&per_page=100",
+			"/repos/wonbyte/ember/actions/runs/2/jobs?filter=latest&per_page=100",
+		]);
 	});
 });
