@@ -5,8 +5,10 @@ import {
 	COMPLETION_GRACE_MS,
 	HEARTBEAT_MS,
 	type LaunchRequest,
+	HARD_LIFETIME_MS,
 	MAX_ATTEMPTS,
 	Runner,
+	TOMBSTONE_TTL_MS,
 } from "../src/runner";
 
 // ---------------------------------------------------------------------------
@@ -18,10 +20,15 @@ class FakeStorage {
 	data = new Map<string, unknown>();
 	alarm: number | null = null;
 
-	async get<T>(key: string): Promise<T | undefined> {
+	async get(keys: string | string[]): Promise<unknown> {
 		// Copy values so that tests catch code that forgets to `put`.
-		const value = this.data.get(key);
-		return value === undefined ? undefined : (structuredClone(value) as T);
+		if (Array.isArray(keys)) {
+			return new Map(
+				keys.filter((k) => this.data.has(k)).map((k) => [k, structuredClone(this.data.get(k))]),
+			);
+		}
+		const value = this.data.get(keys);
+		return value === undefined ? undefined : structuredClone(value);
 	}
 	async put(key: string, value: unknown): Promise<void> {
 		this.data.set(key, structuredClone(value));
@@ -154,6 +161,12 @@ const REQUEST: LaunchRequest = {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** Asserts that a job is over: only the tombstone and its expiry remain. */
+function expectFinished(storage: FakeStorage): void {
+	expect([...storage.data.keys()]).toEqual(["finishedAt"]);
+	expect(storage.alarm).toBe(Date.now() + TOMBSTONE_TTL_MS);
+}
+
 beforeEach(() => {
 	vi.useFakeTimers();
 	vi.setSystemTime(START);
@@ -245,8 +258,7 @@ describe("Runner: launching", () => {
 
 		// The next alarm notices the attempts are used up.
 		await runner.alarm();
-		expect(storage.data.size).toBe(0);
-		expect(storage.alarm).toBeNull();
+		expectFinished(storage);
 		expect(github.count("POST", /generate-jitconfig/)).toBe(MAX_ATTEMPTS);
 	});
 
@@ -289,8 +301,7 @@ describe("Runner: supervising", () => {
 		expect(storage.alarm).toBe(Date.now());
 
 		await runner.alarm();
-		expect(storage.data.size).toBe(0);
-		expect(storage.alarm).toBeNull();
+		expectFinished(storage);
 		expect(container.destroyed).toBe(false);
 	});
 
@@ -324,7 +335,7 @@ describe("Runner: supervising", () => {
 		await runner.alarm();
 		expect(container.destroyed).toBe(true);
 		expect(github.count("DELETE", /\/actions\/runners\/100$/)).toBe(1);
-		expect(storage.data.size).toBe(0);
+		expectFinished(storage);
 	});
 
 	it("does not stop a busy runner at the idle timeout, and asks GitHub only once", async () => {
@@ -350,7 +361,7 @@ describe("Runner: supervising", () => {
 		vi.advanceTimersByTime(60_000);
 		await runner.alarm();
 		expect(container.destroyed).toBe(true);
-		expect(storage.data.size).toBe(0);
+		expectFinished(storage);
 	});
 
 	it("destroys a container that lingers after its job completed", async () => {
@@ -361,7 +372,7 @@ describe("Runner: supervising", () => {
 		vi.advanceTimersByTime(COMPLETION_GRACE_MS);
 		await runner.alarm();
 		expect(container.destroyed).toBe(true);
-		expect(storage.data.size).toBe(0);
+		expectFinished(storage);
 	});
 
 	it("cancels an idle runner whose job was cancelled", async () => {
@@ -388,7 +399,7 @@ describe("Runner: supervising", () => {
 		await runner.alarm();
 		expect(container.running).toBe(false);
 		expect(github.requests).toEqual([]);
-		expect(storage.data.size).toBe(0);
+		expectFinished(storage);
 	});
 
 	it("keeps supervising when GitHub is unreachable", async () => {
@@ -402,13 +413,66 @@ describe("Runner: supervising", () => {
 		expect(storage.alarm).toBe(Date.now() + HEARTBEAT_MS);
 	});
 
-	it("ignores calls for jobs it does not know", async () => {
+	it("ignores a completion for a job it does not know", async () => {
 		const { runner, storage } = setup();
 		await runner.jobCompleted();
-		await runner.cancelIfIdle();
 		await runner.alarm();
 		expect(storage.data.size).toBe(0);
 		expect(storage.alarm).toBeNull();
+	});
+});
+
+describe("Runner: finished jobs", () => {
+	it("does not start a runner again for a job that already finished", async () => {
+		const { runner, container, github, settle } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		github.runnerStatus = "gone";
+		container.exit?.resolve();
+		await settle();
+		await runner.alarm();
+
+		// A redelivered "queued" webhook for the same job.
+		expect(await runner.launch(REQUEST)).toBe("duplicate");
+		expect(github.count("POST", /generate-jitconfig/)).toBe(1);
+	});
+
+	it("ignores a queued event that arrives after the cancellation", async () => {
+		const { runner, storage, github } = setup();
+		await runner.cancelIfIdle(); // "completed" overtook "queued".
+		expectFinished(storage);
+		expect(await runner.launch(REQUEST)).toBe("duplicate");
+		expect(github.requests).toEqual([]);
+	});
+
+	it("erases the tombstone when it expires, and accepts the job ID again", async () => {
+		const { runner, storage } = setup();
+		await runner.cancelIfIdle();
+
+		// An early wake-up re-arms the alarm instead of erasing.
+		vi.advanceTimersByTime(60_000);
+		await runner.alarm();
+		expect(storage.data.has("finishedAt")).toBe(true);
+		expect(storage.alarm).toBe(START + TOMBSTONE_TTL_MS);
+
+		vi.setSystemTime(START + TOMBSTONE_TTL_MS);
+		await runner.alarm();
+		expect(storage.data.size).toBe(0);
+		expect(await runner.launch(REQUEST)).toBe("accepted");
+	});
+
+	it("ends the loop at the hard lifetime limit even if everything is failing", async () => {
+		const { runner, storage, container } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		// GitHub is unreachable, so normal cleanup cannot fully succeed.
+		runner.setFetch(async () => {
+			throw new Error("network down");
+		});
+		vi.advanceTimersByTime(HARD_LIFETIME_MS + 1);
+		await runner.alarm();
+		expect(container.destroyed).toBe(true);
+		expectFinished(storage);
 	});
 });
 

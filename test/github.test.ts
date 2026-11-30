@@ -8,12 +8,20 @@ const target = { owner: "wonbyte", repo: "ember", installationId: 555 };
 
 /** Records requests and answers them from a list of canned responses. */
 function scripted(responses: Response[]) {
-	const requests: { method: string; url: string; headers: Record<string, string> }[] = [];
+	const requests: {
+		method: string;
+		url: string;
+		headers: Record<string, string>;
+		body?: unknown;
+		signal?: AbortSignal | null;
+	}[] = [];
 	const fetchImpl: FetchLike = async (url, init) => {
 		requests.push({
 			method: init?.method ?? "GET",
 			url,
 			headers: init?.headers as Record<string, string>,
+			body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+			signal: init?.signal,
 		});
 		const response = responses.shift();
 		if (!response) throw new Error(`Unexpected request: ${init?.method} ${url}`);
@@ -67,6 +75,30 @@ describe("GitHubClient", () => {
 		// The first call is authenticated with the JWT (three dot-separated parts).
 		expect(requests[0]?.headers.Authorization).toMatch(/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
 		expect(requests[1]?.headers.Authorization).toBe("Bearer installation-token");
+		// The token is limited to runner management on the one repository.
+		expect(requests[0]?.body).toEqual({
+			repositories: ["ember"],
+			permissions: { administration: "write" },
+		});
+		// Every request carries a timeout.
+		expect(requests.every((r) => r.signal instanceof AbortSignal)).toBe(true);
+	});
+
+	it("requests an organization-scoped token when RUNNER_SCOPE is org", async () => {
+		const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+		const env = {
+			RUNNER_SCOPE: "org",
+			GITHUB_APP_ID: "777",
+			GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+		} as Env;
+		const { requests, fetchImpl } = scripted([
+			Response.json({ token: "t" }, { status: 201 }),
+			Response.json({ busy: false }),
+		]);
+		await new GitHubClient(loadConfig(env), env, target, fetchImpl).getRunnerStatus(1);
+		expect(requests[0]?.body).toEqual({
+			permissions: { organization_self_hosted_runners: "write" },
+		});
 	});
 
 	it("explains missing credentials and a missing installation ID", async () => {

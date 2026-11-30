@@ -93,6 +93,52 @@ describe("handleWebhook: authentication", () => {
 	});
 });
 
+describe("handleWebhook: resilience", () => {
+	it("rejects oversized bodies without reading them", async () => {
+		const { env } = fakeEnv();
+		const request = new Request("https://x/webhook", {
+			method: "POST",
+			body: "{}",
+			headers: { "Content-Length": String(26 * 1024 * 1024) },
+		});
+		expect((await handleWebhook(request, env)).status).toBe(413);
+	});
+
+	it("retries a Durable Object call that fails transiently", async () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		let attempts = 0;
+		const env = {
+			GITHUB_WEBHOOK_SECRET: SECRET,
+			RUNNER: {
+				getByName: () => ({
+					launch: async () => {
+						if (++attempts < 3) throw new Error("Durable Object reset");
+						return "accepted";
+					},
+				}),
+			},
+		} as unknown as Env;
+		const response = await handleWebhook(webhook(jobEvent("queued")), env);
+		expect(response.status).toBe(202);
+		expect(attempts).toBe(3);
+	});
+
+	it("gives up after repeated failures so GitHub records the delivery as failed", async () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const env = {
+			GITHUB_WEBHOOK_SECRET: SECRET,
+			RUNNER: {
+				getByName: () => ({
+					launch: async () => {
+						throw new Error("still broken");
+					},
+				}),
+			},
+		} as unknown as Env;
+		await expect(handleWebhook(webhook(jobEvent("queued")), env)).rejects.toThrow("still broken");
+	});
+});
+
 describe("handleWebhook: events", () => {
 	it("answers GitHub's ping", async () => {
 		const { env } = fakeEnv();

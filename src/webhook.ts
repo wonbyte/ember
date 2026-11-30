@@ -43,6 +43,33 @@ interface WorkflowJobEvent {
 	installation?: { id: number };
 }
 
+/** GitHub never sends webhook payloads larger than 25 MB. */
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Calls a Durable Object method, retrying brief failures.
+ *
+ * GitHub does not redeliver a failed webhook by itself, so an error here
+ * would leave a job queued with no runner. Calls to a Durable Object can
+ * fail transiently (for example while it is being moved or restarted), and
+ * every method we call is safe to repeat, so try a few times before giving
+ * up. `call` must create a fresh stub each time: a stub that has thrown may
+ * be permanently broken.
+ */
+async function withRetry<T>(call: () => Promise<T>): Promise<T> {
+	const delaysMs = [100, 500];
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await call();
+		} catch (error) {
+			const delay = delaysMs[attempt];
+			if (delay === undefined) throw error;
+			console.warn(`Durable Object call failed, retrying in ${delay} ms:`, error);
+			await new Promise((resolve) => setTimeout(resolve, delay));
+		}
+	}
+}
+
 /** Builds a small JSON response. GitHub shows it in its delivery log. */
 function json(status: number, body: Record<string, unknown>): Response {
 	return Response.json(body, { status });
@@ -75,6 +102,11 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
 	// bytes GitHub sent, so it must be checked before (and independently of)
 	// JSON parsing. This check is what stops strangers from starting
 	// containers on your account by POSTing to the public webhook URL.
+	// Refuse oversized bodies before reading them into memory; this endpoint
+	// is public, and unauthenticated callers reach this line.
+	if (Number(request.headers.get("Content-Length") ?? 0) > MAX_BODY_BYTES) {
+		return json(413, { error: "Payload too large." });
+	}
 	const body = await request.text();
 	const signature = request.headers.get("X-Hub-Signature-256");
 	if (!(await verifyWebhookSignature(env.GITHUB_WEBHOOK_SECRET, body, signature))) {
@@ -125,16 +157,18 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
 			// `getByName` returns a "stub": a local handle whose method calls
 			// are forwarded to the Durable Object, wherever it lives. The
 			// object is created automatically the first time it is used.
-			const result = await env.RUNNER.getByName(ownRunnerName).launch({
-				jobId: job.id,
-				jobName: job.name,
-				owner,
-				repo: repository.name,
-				installationId: event.installation?.id,
-				runnerName: ownRunnerName,
-				runnerLabels: match.runnerLabels,
-				instance: match.instance,
-			});
+			const result = await withRetry(() =>
+				env.RUNNER.getByName(ownRunnerName).launch({
+					jobId: job.id,
+					jobName: job.name,
+					owner,
+					repo: repository.name,
+					installationId: event.installation?.id,
+					runnerName: ownRunnerName,
+					runnerLabels: match.runnerLabels,
+					instance: match.instance,
+				}),
+			);
 			// 202 Accepted: the runner is being started in the background.
 			return json(202, { ok: true, runner: ownRunnerName, instance: match.instance, result });
 		}
@@ -150,14 +184,14 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
 				// One of our runners ran the job: make sure its container goes
 				// away. The runner started "for" this job, if different, is
 				// left alone: it is serving the job whose runner was borrowed.
-				await env.RUNNER.getByName(ranOn.toLowerCase()).jobCompleted();
+				await withRetry(() => env.RUNNER.getByName(ranOn.toLowerCase()).jobCompleted());
 				return json(200, { ok: true, completed: ranOn });
 			}
 
 			if (!ranOn) {
 				// The job ended without ever running (usually cancelled while
 				// queued), so the runner started for it is now surplus.
-				await env.RUNNER.getByName(ownRunnerName).cancelIfIdle();
+				await withRetry(() => env.RUNNER.getByName(ownRunnerName).cancelIfIdle());
 				return json(200, { ok: true, cancelled: ownRunnerName });
 			}
 

@@ -77,7 +77,9 @@ Step by step:
 4. The object starts a container from the runner image and passes it that
    configuration. The runner inside connects to GitHub and receives the job.
 5. When the job ends, the runner exits, the container stops, and its disk is
-   thrown away. The object removes any leftovers and deletes its own storage.
+   thrown away. The object removes any leftovers and deletes its own storage,
+   keeping only a "finished" marker for a day so that a repeated webhook for
+   the same job is ignored.
 
 The Durable Object also acts as a supervisor. Once a minute it checks its
 container and stops it if the job was cancelled, if the runner sat idle, or if
@@ -386,6 +388,11 @@ new version is published; merge it and redeploy.
   exposing secrets to `pull_request` workflows.
 - **Keep the GitHub App private** ("Only on this account") and consider
   setting `ALLOWED_OWNERS`.
+- **Narrow tokens.** With a GitHub App, each access token Ember requests is
+  limited to runner management, and for repository-level runners to the one
+  repository whose job is starting. It expires within an hour.
+- **Pinned base image.** The Dockerfile pins GitHub's runner image by digest,
+  so its contents cannot change underneath you between builds.
 - **Secrets** live in Cloudflare's secret store, never in this repository.
   The runner configuration is passed to the container in memory and is not
   written to storage or logs.

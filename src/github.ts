@@ -18,6 +18,9 @@ import type { Env } from "./env";
  */
 const API_VERSION = "2026-03-10";
 
+/** Give up on a GitHub API request after this long. */
+const REQUEST_TIMEOUT_MS = 15_000;
+
 /** Identifies where a runner is (or will be) registered. */
 export interface RunnerTarget {
 	/** The account (user or organization) that owns the repository. */
@@ -196,9 +199,22 @@ export class GitHubClient {
 				);
 			}
 			const jwt = await createAppJwt(GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY);
+			// Least privilege: by default an installation token can do
+			// everything the App may do, on every repository it is installed
+			// on. Ask for a token limited to managing runners, and (for
+			// repository-level runners) to the one repository involved.
+			const scope =
+				this.config.scope === "org"
+					? { permissions: { organization_self_hosted_runners: "write" } }
+					: { repositories: [this.target.repo], permissions: { administration: "write" } };
 			const response = await this.fetchImpl(
 				`${this.config.apiUrl}/app/installations/${this.target.installationId}/access_tokens`,
-				{ method: "POST", headers: this.headers(jwt) },
+				{
+					method: "POST",
+					headers: { ...this.headers(jwt), "Content-Type": "application/json" },
+					body: JSON.stringify(scope),
+					signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+				},
 			);
 			await this.assertOk(response, "create an installation access token");
 			this.token = ((await response.json()) as { token: string }).token;
@@ -230,7 +246,13 @@ export class GitHubClient {
 	/** Sends one authenticated API request. */
 	private async request(method: string, path: string, body?: unknown): Promise<Response> {
 		const headers = this.headers(await this.getToken());
-		const init: RequestInit = { method, headers };
+		const init: RequestInit = {
+			method,
+			headers,
+			// Without a timeout, a request GitHub never answers would stall
+			// the Durable Object's alarm handler indefinitely.
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		};
 		if (body !== undefined) {
 			headers["Content-Type"] = "application/json";
 			init.body = JSON.stringify(body);

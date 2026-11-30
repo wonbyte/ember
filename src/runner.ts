@@ -27,7 +27,8 @@
  *                     container. Stop it if it idles, overruns, or outlives
  *                     its job.
  *   4. Clean up       When the container has exited: remove any leftover
- *                     runner registration and erase this object's storage.
+ *                     runner registration and erase this object's storage,
+ *                     apart from a short-lived "finished" marker.
  *
  * The runner program exits by itself after one job, so in the normal case
  * step 3 simply notices that the container is gone and proceeds to step 4.
@@ -37,7 +38,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { type Config, type InstanceType, loadConfig } from "./config";
+import { type Config, type InstanceType, loadConfig, MAX_JOB_MINUTES_LIMIT } from "./config";
 import type { Env } from "./env";
 import { type FetchLike, GitHubClient } from "./github";
 
@@ -60,6 +61,23 @@ export const MAX_ATTEMPTS = 5;
 
 /** Give up provisioning entirely this long after the job was queued. */
 export const PROVISION_DEADLINE_MS = 15 * 60_000;
+
+/**
+ * How long a finished job is remembered. While the memory (a "tombstone")
+ * exists, a repeated or late "queued" webhook for the same job is ignored
+ * instead of starting a runner that no job is waiting for. GitHub lets you
+ * redeliver webhooks by hand, and deliveries can arrive out of order.
+ */
+export const TOMBSTONE_TTL_MS = 24 * 60 * 60_000;
+
+/**
+ * Absolute upper bound on how long one job may occupy this object, whatever
+ * goes wrong: the provisioning window, plus the longest job Cloudflare
+ * allows, plus some slack. It guarantees the alarm loop always ends, even if
+ * (say) the GitHub credentials are revoked while a job is in flight.
+ */
+export const HARD_LIFETIME_MS =
+	PROVISION_DEADLINE_MS + MAX_JOB_MINUTES_LIMIT * 60_000 + 15 * 60_000;
 
 /**
  * How long to wait before the next attempt: 10s, 20s, 40s, 80s, 160s.
@@ -120,6 +138,8 @@ interface RunnerState extends LaunchRequest {
  * slow network request cannot have its update overwritten.
  */
 const STATE_KEY = "state";
+/** Time the job finished; the only key left once a job is over. */
+const TOMBSTONE_KEY = "finishedAt";
 const COMPLETED_AT_KEY = "completedAt";
 const CANCEL_REQUESTED_KEY = "cancelRequested";
 
@@ -170,8 +190,9 @@ export class Runner extends DurableObject<Env> {
 	 * @returns "accepted" for a new job, "duplicate" if we already have it.
 	 */
 	async launch(request: LaunchRequest): Promise<"accepted" | "duplicate"> {
-		const existing = await this.ctx.storage.get<RunnerState>(STATE_KEY);
-		if (existing) return "duplicate";
+		// Already in progress, or already finished (see TOMBSTONE_TTL_MS).
+		const known = await this.ctx.storage.get([STATE_KEY, TOMBSTONE_KEY]);
+		if (known.size > 0) return "duplicate";
 
 		const state: RunnerState = {
 			...request,
@@ -206,7 +227,13 @@ export class Runner extends DurableObject<Env> {
 	 * different job.
 	 */
 	async cancelIfIdle(): Promise<void> {
-		if (!(await this.ctx.storage.get(STATE_KEY))) return;
+		if (!(await this.ctx.storage.get(STATE_KEY))) {
+			// We have not heard of this job. Webhooks can arrive out of order,
+			// so its "queued" event may still be on the way: leave a tombstone
+			// so that it is ignored when it arrives.
+			if (!(await this.ctx.storage.get(TOMBSTONE_KEY))) await this.writeTombstone();
+			return;
+		}
 		await this.ctx.storage.put(CANCEL_REQUESTED_KEY, true);
 		await this.ctx.storage.setAlarm(Date.now());
 	}
@@ -221,8 +248,27 @@ export class Runner extends DurableObject<Env> {
 	 */
 	override async alarm(): Promise<void> {
 		const state = await this.ctx.storage.get<RunnerState>(STATE_KEY);
-		// No state means the job is already finished and cleaned up.
-		if (!state) return;
+		if (!state) {
+			// The job is over. This alarm is the tombstone expiring: erase the
+			// last trace, after which the object costs nothing.
+			const finishedAt = await this.ctx.storage.get<number>(TOMBSTONE_KEY);
+			if (finishedAt !== undefined && Date.now() < finishedAt + TOMBSTONE_TTL_MS) {
+				await this.ctx.storage.setAlarm(finishedAt + TOMBSTONE_TTL_MS);
+			} else {
+				await this.ctx.storage.deleteAll();
+			}
+			return;
+		}
+
+		// Safety net: no job may keep this loop alive beyond the hard limit.
+		if (Date.now() - state.createdAt > HARD_LIFETIME_MS) {
+			try {
+				await this.ctx.container?.destroy();
+			} catch (error) {
+				console.error(`[${state.runnerName}] Could not destroy the container:`, error);
+			}
+			return this.finish(state, "the hard lifetime limit was reached");
+		}
 
 		try {
 			if (state.phase === "provisioning") {
@@ -240,10 +286,10 @@ export class Runner extends DurableObject<Env> {
 
 	/** Phase "provisioning": register the runner and start the container. */
 	private async provision(state: RunnerState): Promise<void> {
-		const config = loadConfig(this.env);
-		const container = this.container();
 		const now = Date.now();
 
+		// These checks come first so that they still apply when something
+		// below keeps failing.
 		if (await this.ctx.storage.get(CANCEL_REQUESTED_KEY)) {
 			return this.finish(state, "the job ended before a runner was started");
 		}
@@ -253,6 +299,9 @@ export class Runner extends DurableObject<Env> {
 
 		state.attempts += 1;
 		try {
+			const config = loadConfig(this.env);
+			const container = this.container();
+
 			// `container.running` can already be true here if a previous
 			// attempt started the container but crashed before saving that
 			// fact. In that case skip straight to supervising it.
@@ -403,8 +452,8 @@ export class Runner extends DurableObject<Env> {
 	}
 
 	/**
-	 * Final cleanup. After this, the object has no storage and no alarm, so
-	 * it costs nothing and Cloudflare forgets about it.
+	 * Final cleanup. Afterwards only a tombstone remains, and that is erased
+	 * a day later, at which point the object costs nothing.
 	 */
 	private async finish(state: RunnerState, reason: string): Promise<void> {
 		if (state.runnerId) {
@@ -419,9 +468,19 @@ export class Runner extends DurableObject<Env> {
 				console.warn(`[${state.runnerName}] Could not remove the runner registration:`, error);
 			}
 		}
-		await this.ctx.storage.deleteAlarm();
-		await this.ctx.storage.deleteAll();
+		await this.writeTombstone();
 		console.log(`[${state.runnerName}] Finished: ${reason}.`);
+	}
+
+	/**
+	 * Erases everything about the job except the time it finished, and sets
+	 * an alarm to erase that too once TOMBSTONE_TTL_MS has passed.
+	 */
+	private async writeTombstone(): Promise<void> {
+		const now = Date.now();
+		await this.ctx.storage.deleteAll();
+		await this.ctx.storage.put(TOMBSTONE_KEY, now);
+		await this.ctx.storage.setAlarm(now + TOMBSTONE_TTL_MS);
 	}
 
 	/**

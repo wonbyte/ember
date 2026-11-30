@@ -21,9 +21,14 @@
 # The tag is the runner version. Keep it current: GitHub refuses to hand jobs
 # to runners that are too many versions behind. Dependabot
 # (.github/dependabot.yml) opens a pull request when a new version is out.
+#
+# The `@sha256:...` part pins the exact image contents. A tag can be moved to
+# point at different contents; a digest cannot, so a build today and a build
+# next month are guaranteed to start from the same bytes. Dependabot updates
+# the tag and the digest together.
 # Releases: https://github.com/actions/runner/releases
 # ---------------------------------------------------------------------------
-FROM ghcr.io/actions/actions-runner:2.338.2
+FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
 
 # Installing packages requires root; we switch back to "runner" at the end.
 USER root
