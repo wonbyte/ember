@@ -1,0 +1,119 @@
+// Wrangler is Cloudflare's CLI. This file tells it what to deploy:
+//   1. a Worker (the HTTP endpoint that receives GitHub webhooks),
+//   2. a Durable Object class (one tiny stateful object per CI job), and
+//   3. a Container application (the image that actually runs the CI job).
+//
+// Reference: https://developers.cloudflare.com/workers/wrangler/configuration/
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+
+	// The Worker's name. Your webhook URL becomes
+	// https://ember.<your-subdomain>.workers.dev/webhook
+	"name": "ember",
+
+	// Entry point of the Worker code.
+	"main": "src/index.ts",
+
+	// Pins the Workers runtime behaviour to a known date so that future
+	// runtime changes cannot silently break the Worker.
+	"compatibility_date": "2026-11-29",
+
+	// Upload source maps so stack traces in logs point at TypeScript lines.
+	"upload_source_maps": true,
+
+	// Send `console.log` output from the Worker, the Durable Object and the
+	// container's stdout/stderr to Workers Logs (visible in the dashboard and
+	// with `wrangler tail`).
+	"observability": {
+		"enabled": true
+	},
+
+	// ---------------------------------------------------------------------
+	// The container image that runs each CI job.
+	// ---------------------------------------------------------------------
+	"containers": [
+		{
+			// Must match the exported Durable Object class in src/index.ts.
+			"class_name": "Runner",
+
+			// "durable_object" means our code decides, per job, which image and
+			// which machine size to start (see src/runner.ts). It is the
+			// policy Cloudflare recommends for new applications; the older
+			// "default" policy is deprecated.
+			"scheduling_policy": "durable_object",
+
+			// Named images. `wrangler deploy` builds each Dockerfile with your
+			// local Docker, pushes it to Cloudflare's registry, and exposes it
+			// to the Durable Object as `ctx.container.images.<name>`.
+			"images": {
+				"runner": {
+					"dockerfile": "./container/Dockerfile"
+				}
+			}
+		}
+	],
+
+	// Makes the Durable Object namespace available to the Worker as
+	// `env.RUNNER`.
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "RUNNER",
+				"class_name": "Runner"
+			}
+		]
+	},
+
+	// Declares the Durable Object class and gives it SQLite-backed storage
+	// (the storage backend required for containers).
+	"exports": {
+		"Runner": {
+			"type": "durable-object",
+			"storage": "sqlite"
+		}
+	},
+
+	// Secrets are NOT stored in this file. Set them with
+	// `npx wrangler secret put <NAME>` (deployed Worker) or in a `.dev.vars`
+	// file (local development). See README.md ("Secrets") for the list.
+
+	// ---------------------------------------------------------------------
+	// Non-secret settings. Every value is a string. See README.md
+	// ("Configuration reference") for a full explanation of each one.
+	// ---------------------------------------------------------------------
+	"vars": {
+		// The label you put in `runs-on:`. Changing this to "acme" means
+		// workflows use `runs-on: acme` (or `acme-standard-4`, ...).
+		"RUNNER_LABEL": "ember",
+
+		// Machine size used for a plain `runs-on: ember`.
+		// One of: basic, standard-1, standard-2, standard-3, standard-4.
+		"DEFAULT_INSTANCE_TYPE": "standard-2",
+
+		// "repo": register each runner on the repository that queued the job.
+		// "org":  register each runner on the organization (GitHub
+		//         organizations only).
+		"RUNNER_SCOPE": "repo",
+
+		// Runner group to register runners in. 1 is GitHub's built-in
+		// "Default" group; only organizations can create other groups.
+		"RUNNER_GROUP_ID": "1",
+
+		// Comma-separated GitHub account names (users or organizations) that
+		// may use these runners, e.g. "wonbyte,my-other-org". Empty means
+		// "anyone who can send a correctly signed webhook".
+		"ALLOWED_OWNERS": "",
+
+		// Hard limit on how long one job's container may live, in minutes.
+		// Cloudflare caps this at 360 (6 hours).
+		"MAX_JOB_MINUTES": "360",
+
+		// A runner that has not picked up any job after this many minutes is
+		// shut down (for example because its job was cancelled).
+		"IDLE_TIMEOUT_MINUTES": "5",
+
+		// GitHub REST API base URL. Change only for GitHub Enterprise Server,
+		// e.g. "https://github.example.com/api/v3".
+		"GITHUB_API_URL": "https://api.github.com"
+	}
+}

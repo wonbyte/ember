@@ -1,0 +1,171 @@
+/**
+ * Handles GitHub's `workflow_job` webhook.
+ *
+ * What is a webhook? An HTTP POST request that GitHub sends to a URL of your
+ * choosing whenever something happens. We subscribe to "workflow job" events,
+ * so GitHub tells us each time a CI job is queued, starts, or completes:
+ *
+ *   action "queued"       A job is waiting for a runner  -> start one.
+ *   action "in_progress"  A runner picked the job up     -> nothing to do.
+ *   action "completed"    The job ended                  -> clean up.
+ *
+ * Payload reference:
+ * https://docs.github.com/en/webhooks/webhook-events-and-payloads#workflow_job
+ */
+
+import {
+	type Config,
+	ConfigError,
+	isOurRunnerName,
+	loadConfig,
+	matchJob,
+	runnerNameForJob,
+} from "./config";
+import { verifyWebhookSignature } from "./crypto";
+import type { Env } from "./env";
+
+/** The parts of the `workflow_job` payload that we use. */
+interface WorkflowJobEvent {
+	action?: string;
+	workflow_job?: {
+		id: number;
+		name: string;
+		/** The job's `runs-on` value, always as a list. */
+		labels: string[];
+		/** Name of the runner that ran the job; null if none ever did. */
+		runner_name: string | null;
+	};
+	repository?: {
+		name: string;
+		owner: { login: string };
+	};
+	/** Present when the webhook was sent on behalf of a GitHub App. */
+	installation?: { id: number };
+}
+
+/** Builds a small JSON response. GitHub shows it in its delivery log. */
+function json(status: number, body: Record<string, unknown>): Response {
+	return Response.json(body, { status });
+}
+
+/**
+ * Entry point for `POST /webhook`.
+ *
+ * Status codes: 2xx tells GitHub the delivery succeeded (including
+ * deliveries we deliberately ignore); 4xx/5xx marks it as failed in GitHub's
+ * "Recent deliveries" list, which is where you look when debugging.
+ */
+export async function handleWebhook(request: Request, env: Env): Promise<Response> {
+	// --- 1. Configuration --------------------------------------------------
+	let config: Config;
+	try {
+		config = loadConfig(env);
+	} catch (error) {
+		if (!(error instanceof ConfigError)) throw error;
+		console.error("Invalid configuration:", error.message);
+		return json(500, { error: `Invalid configuration: ${error.message}` });
+	}
+	if (!env.GITHUB_WEBHOOK_SECRET) {
+		console.error("The GITHUB_WEBHOOK_SECRET secret is not set.");
+		return json(500, { error: "The GITHUB_WEBHOOK_SECRET secret is not set." });
+	}
+
+	// --- 2. Authentication -------------------------------------------------
+	// Read the body as raw text: the signature is computed over the exact
+	// bytes GitHub sent, so it must be checked before (and independently of)
+	// JSON parsing. This check is what stops strangers from starting
+	// containers on your account by POSTing to the public webhook URL.
+	const body = await request.text();
+	const signature = request.headers.get("X-Hub-Signature-256");
+	if (!(await verifyWebhookSignature(env.GITHUB_WEBHOOK_SECRET, body, signature))) {
+		return json(401, { error: "Missing or invalid webhook signature." });
+	}
+
+	// --- 3. Which event is this? -------------------------------------------
+	const eventName = request.headers.get("X-GitHub-Event");
+	if (eventName === "ping") {
+		// GitHub sends "ping" once when a webhook is created, to test it.
+		return json(200, { ok: true, message: "pong" });
+	}
+	if (eventName !== "workflow_job") {
+		return json(200, { ok: true, ignored: `event "${eventName}" is not handled` });
+	}
+
+	let event: WorkflowJobEvent;
+	try {
+		event = JSON.parse(body) as WorkflowJobEvent;
+	} catch {
+		return json(400, { error: "The request body is not valid JSON." });
+	}
+	const job = event.workflow_job;
+	const repository = event.repository;
+	if (!job || !repository || !Array.isArray(job.labels)) {
+		return json(400, { error: "The payload is not a workflow_job event." });
+	}
+
+	// --- 4. Is this job ours? ----------------------------------------------
+	const owner = repository.owner.login;
+	if (config.allowedOwners.length > 0 && !config.allowedOwners.includes(owner.toLowerCase())) {
+		return json(200, { ok: true, ignored: `owner "${owner}" is not in ALLOWED_OWNERS` });
+	}
+
+	const match = matchJob(config, job.labels);
+	if (!match) {
+		// For example a job with `runs-on: ubuntu-latest`.
+		return json(200, { ok: true, ignored: "the job's runs-on labels are not for this runner" });
+	}
+
+	// Each job gets its own runner, named after the job's ID. The same name
+	// identifies the Durable Object that supervises the runner's container.
+	const ownRunnerName = runnerNameForJob(config, job.id);
+
+	// --- 5. Act on it ------------------------------------------------------
+	switch (event.action) {
+		case "queued": {
+			// `getByName` returns a "stub": a local handle whose method calls
+			// are forwarded to the Durable Object, wherever it lives. The
+			// object is created automatically the first time it is used.
+			const result = await env.RUNNER.getByName(ownRunnerName).launch({
+				jobId: job.id,
+				jobName: job.name,
+				owner,
+				repo: repository.name,
+				installationId: event.installation?.id,
+				runnerName: ownRunnerName,
+				runnerLabels: match.runnerLabels,
+				instance: match.instance,
+			});
+			// 202 Accepted: the runner is being started in the background.
+			return json(202, { ok: true, runner: ownRunnerName, instance: match.instance, result });
+		}
+
+		case "completed": {
+			// Important subtlety: GitHub gives a queued job to ANY idle runner
+			// with matching labels, not necessarily the one we started for it.
+			// So the runner that ran this job (`job.runner_name`) may differ
+			// from the one named after it (`ownRunnerName`).
+			const ranOn = job.runner_name;
+
+			if (ranOn && isOurRunnerName(config, ranOn)) {
+				// One of our runners ran the job: make sure its container goes
+				// away. The runner started "for" this job, if different, is
+				// left alone: it is serving the job whose runner was borrowed.
+				await env.RUNNER.getByName(ranOn.toLowerCase()).jobCompleted();
+				return json(200, { ok: true, completed: ranOn });
+			}
+
+			if (!ranOn) {
+				// The job ended without ever running (usually cancelled while
+				// queued), so the runner started for it is now surplus.
+				await env.RUNNER.getByName(ownRunnerName).cancelIfIdle();
+				return json(200, { ok: true, cancelled: ownRunnerName });
+			}
+
+			return json(200, { ok: true, ignored: `the job ran on "${ranOn}", not one of our runners` });
+		}
+
+		default:
+			// "in_progress", "waiting", and anything GitHub adds in future.
+			return json(200, { ok: true, ignored: `action "${event.action}" needs no handling` });
+	}
+}

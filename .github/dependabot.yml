@@ -1,0 +1,25 @@
+# Dependabot opens pull requests when dependencies have new versions.
+# https://docs.github.com/en/code-security/dependabot
+version: 2
+updates:
+  # The GitHub Actions runner version pinned in container/Dockerfile. This one
+  # matters most: GitHub stops sending jobs to runners that are too old.
+  - package-ecosystem: docker
+    directory: /container
+    schedule:
+      interval: weekly
+
+  # Wrangler, TypeScript and the test runner.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dev-dependencies:
+        patterns: ["*"]
+
+  # Actions used by .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
