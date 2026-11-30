@@ -1,0 +1,194 @@
+import { createHmac } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import type { Env } from "../src/env";
+import { handleWebhook } from "../src/webhook";
+
+const SECRET = "test-secret";
+
+/** A fake Durable Object namespace that records which methods were called. */
+function fakeEnv(vars: Partial<Env> = {}) {
+	const calls: { name: string; method: string; args: unknown[] }[] = [];
+	const stub = (name: string) => ({
+		launch: vi.fn(async (...args: unknown[]) => {
+			calls.push({ name, method: "launch", args });
+			return "accepted";
+		}),
+		jobCompleted: vi.fn(async (...args: unknown[]) => {
+			calls.push({ name, method: "jobCompleted", args });
+		}),
+		cancelIfIdle: vi.fn(async (...args: unknown[]) => {
+			calls.push({ name, method: "cancelIfIdle", args });
+		}),
+	});
+	const env = {
+		GITHUB_WEBHOOK_SECRET: SECRET,
+		RUNNER: { getByName: (name: string) => stub(name) },
+		...vars,
+	} as unknown as Env;
+	return { env, calls };
+}
+
+/** Builds a signed webhook request, as GitHub would send it. */
+function webhook(payload: unknown, options: { event?: string; secret?: string } = {}): Request {
+	const body = typeof payload === "string" ? payload : JSON.stringify(payload);
+	const signature = createHmac("sha256", options.secret ?? SECRET).update(body).digest("hex");
+	return new Request("https://ember.example.workers.dev/webhook", {
+		method: "POST",
+		body,
+		headers: {
+			"X-GitHub-Event": options.event ?? "workflow_job",
+			"X-Hub-Signature-256": `sha256=${signature}`,
+		},
+	});
+}
+
+/** A `workflow_job` payload with sensible defaults. */
+function jobEvent(
+	action: string,
+	job: { labels?: string[]; runner_name?: string | null; id?: number } = {},
+) {
+	return {
+		action,
+		workflow_job: {
+			id: job.id ?? 42,
+			name: "build",
+			labels: job.labels ?? ["ember"],
+			runner_name: job.runner_name ?? null,
+		},
+		repository: { name: "ember", owner: { login: "wonbyte" } },
+		installation: { id: 999 },
+	};
+}
+
+describe("handleWebhook: authentication", () => {
+	it("rejects a request signed with the wrong secret", async () => {
+		const { env, calls } = fakeEnv();
+		const response = await handleWebhook(webhook(jobEvent("queued"), { secret: "nope" }), env);
+		expect(response.status).toBe(401);
+		expect(calls).toEqual([]);
+	});
+
+	it("rejects a request with no signature", async () => {
+		const { env } = fakeEnv();
+		const request = new Request("https://x/webhook", {
+			method: "POST",
+			body: JSON.stringify(jobEvent("queued")),
+			headers: { "X-GitHub-Event": "workflow_job" },
+		});
+		expect((await handleWebhook(request, env)).status).toBe(401);
+	});
+
+	it("fails closed when the webhook secret is not configured", async () => {
+		const { env, calls } = fakeEnv({ GITHUB_WEBHOOK_SECRET: undefined });
+		const response = await handleWebhook(webhook(jobEvent("queued"), { secret: "" }), env);
+		expect(response.status).toBe(500);
+		expect(calls).toEqual([]);
+	});
+
+	it("reports invalid configuration", async () => {
+		const { env } = fakeEnv({ RUNNER_SCOPE: "galaxy" });
+		const response = await handleWebhook(webhook(jobEvent("queued")), env);
+		expect(response.status).toBe(500);
+		expect(await response.json()).toMatchObject({ error: expect.stringMatching(/RUNNER_SCOPE/) });
+	});
+});
+
+describe("handleWebhook: events", () => {
+	it("answers GitHub's ping", async () => {
+		const { env } = fakeEnv();
+		const response = await handleWebhook(webhook({ zen: "Keep it simple." }, { event: "ping" }), env);
+		expect(response.status).toBe(200);
+	});
+
+	it("ignores other event types", async () => {
+		const { env, calls } = fakeEnv();
+		const response = await handleWebhook(webhook({}, { event: "push" }), env);
+		expect(response.status).toBe(200);
+		expect(calls).toEqual([]);
+	});
+
+	it("rejects bodies that are not JSON or not workflow_job payloads", async () => {
+		const { env } = fakeEnv();
+		expect((await handleWebhook(webhook("not json"), env)).status).toBe(400);
+		expect((await handleWebhook(webhook({ action: "queued" }), env)).status).toBe(400);
+	});
+
+	it("launches a runner for a queued job", async () => {
+		const { env, calls } = fakeEnv();
+		const response = await handleWebhook(webhook(jobEvent("queued")), env);
+		expect(response.status).toBe(202);
+		expect(calls).toEqual([
+			{
+				name: "ember-42",
+				method: "launch",
+				args: [
+					{
+						jobId: 42,
+						jobName: "build",
+						owner: "wonbyte",
+						repo: "ember",
+						installationId: 999,
+						runnerName: "ember-42",
+						runnerLabels: ["self-hosted", "linux", "x64", "ember"],
+						instance: "standard-2",
+					},
+				],
+			},
+		]);
+	});
+
+	it("uses the machine size requested by the label", async () => {
+		const { env, calls } = fakeEnv();
+		await handleWebhook(webhook(jobEvent("queued", { labels: ["ember-standard-4"] })), env);
+		expect(calls[0]?.args[0]).toMatchObject({
+			instance: "standard-4",
+			runnerLabels: ["self-hosted", "linux", "x64", "ember-standard-4"],
+		});
+	});
+
+	it("ignores jobs for other runners", async () => {
+		const { env, calls } = fakeEnv();
+		const response = await handleWebhook(
+			webhook(jobEvent("queued", { labels: ["ubuntu-latest"] })),
+			env,
+		);
+		expect(response.status).toBe(200);
+		expect(calls).toEqual([]);
+	});
+
+	it("ignores owners outside ALLOWED_OWNERS", async () => {
+		const { env, calls } = fakeEnv({ ALLOWED_OWNERS: "someone-else" });
+		const response = await handleWebhook(webhook(jobEvent("queued")), env);
+		expect(response.status).toBe(200);
+		expect(calls).toEqual([]);
+
+		const allowed = fakeEnv({ ALLOWED_OWNERS: "someone-else, WonByte" });
+		await handleWebhook(webhook(jobEvent("queued")), allowed.env);
+		expect(allowed.calls).toHaveLength(1);
+	});
+
+	it("does nothing for in_progress", async () => {
+		const { env, calls } = fakeEnv();
+		await handleWebhook(webhook(jobEvent("in_progress", { runner_name: "ember-42" })), env);
+		expect(calls).toEqual([]);
+	});
+
+	it("notifies the runner that actually ran a completed job", async () => {
+		const { env, calls } = fakeEnv();
+		// Job 42 was run by the runner that had been started for job 7.
+		await handleWebhook(webhook(jobEvent("completed", { runner_name: "ember-7" })), env);
+		expect(calls).toEqual([{ name: "ember-7", method: "jobCompleted", args: [] }]);
+	});
+
+	it("cancels the job's own runner when the job never ran", async () => {
+		const { env, calls } = fakeEnv();
+		await handleWebhook(webhook(jobEvent("completed", { runner_name: null })), env);
+		expect(calls).toEqual([{ name: "ember-42", method: "cancelIfIdle", args: [] }]);
+	});
+
+	it("leaves runners alone when a foreign runner ran the job", async () => {
+		const { env, calls } = fakeEnv();
+		await handleWebhook(webhook(jobEvent("completed", { runner_name: "my-laptop" })), env);
+		expect(calls).toEqual([]);
+	});
+});

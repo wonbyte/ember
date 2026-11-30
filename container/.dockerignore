@@ -1,0 +1,4 @@
+# Only entrypoint.sh is needed inside the image. Ignore everything else in
+# this directory so stray files never end up in the build context.
+*
+!entrypoint.sh

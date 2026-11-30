@@ -1,0 +1,431 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Env } from "../src/env";
+import type { FetchLike } from "../src/github";
+import {
+	COMPLETION_GRACE_MS,
+	HEARTBEAT_MS,
+	type LaunchRequest,
+	MAX_ATTEMPTS,
+	Runner,
+} from "../src/runner";
+
+// ---------------------------------------------------------------------------
+// Fakes for the pieces of the Workers runtime that the Runner uses
+// ---------------------------------------------------------------------------
+
+/** In-memory replacement for Durable Object storage. */
+class FakeStorage {
+	data = new Map<string, unknown>();
+	alarm: number | null = null;
+
+	async get<T>(key: string): Promise<T | undefined> {
+		// Copy values so that tests catch code that forgets to `put`.
+		const value = this.data.get(key);
+		return value === undefined ? undefined : (structuredClone(value) as T);
+	}
+	async put(key: string, value: unknown): Promise<void> {
+		this.data.set(key, structuredClone(value));
+	}
+	async delete(key: string): Promise<boolean> {
+		return this.data.delete(key);
+	}
+	async deleteAll(): Promise<void> {
+		this.data.clear();
+	}
+	async setAlarm(time: number): Promise<void> {
+		this.alarm = time;
+	}
+	async deleteAlarm(): Promise<void> {
+		this.alarm = null;
+	}
+}
+
+/** Replacement for `ctx.container`. */
+class FakeContainer {
+	running = false;
+	images = { runner: "registry.cloudflare.com/acct/ember-runner@sha256:abc" };
+	startOptions: ContainerStartupOptions | undefined;
+	inactivityTimeout: number | undefined;
+	destroyed = false;
+	/** Settle this to simulate the container exiting. */
+	exit: { resolve: () => void; reject: (error: unknown) => void } | undefined;
+
+	start(options?: ContainerStartupOptions): void {
+		if (this.running) throw new Error("already running");
+		this.running = true;
+		this.startOptions = options;
+	}
+	monitor(): Promise<void> {
+		return new Promise((resolve, reject) => {
+			this.exit = {
+				resolve: () => {
+					this.running = false;
+					resolve();
+				},
+				reject: (error) => {
+					this.running = false;
+					reject(error);
+				},
+			};
+		});
+	}
+	async destroy(): Promise<void> {
+		this.running = false;
+		this.destroyed = true;
+		this.exit?.resolve();
+	}
+	async setInactivityTimeout(durationMs: number): Promise<void> {
+		this.inactivityTimeout = durationMs;
+	}
+}
+
+/** A scripted fake of the GitHub API. */
+class FakeGitHub {
+	requests: { method: string; path: string; body?: unknown }[] = [];
+	/** What `GET .../runners/{id}` reports. */
+	runnerStatus: "busy" | "idle" | "gone" = "idle";
+	/** When set, registering a runner fails with this status code. */
+	failRegistrationWith: number | undefined;
+	nextRunnerId = 100;
+
+	fetch: FetchLike = async (input, init) => {
+		const path = new URL(input).pathname + new URL(input).search;
+		const method = init?.method ?? "GET";
+		const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+		this.requests.push({ method, path, body });
+
+		if (path.endsWith("/generate-jitconfig")) {
+			if (this.failRegistrationWith) {
+				return Response.json({ message: "nope" }, { status: this.failRegistrationWith });
+			}
+			return Response.json(
+				{ runner: { id: this.nextRunnerId++ }, encoded_jit_config: "JIT-SECRET" },
+				{ status: 201 },
+			);
+		}
+		if (method === "GET" && /\/actions\/runners\/\d+$/.test(path)) {
+			if (this.runnerStatus === "gone") return Response.json({}, { status: 404 });
+			return Response.json({ busy: this.runnerStatus === "busy" });
+		}
+		if (method === "DELETE") return new Response(null, { status: 204 });
+		return Response.json({ message: `unexpected ${method} ${path}` }, { status: 500 });
+	};
+
+	count(method: string, pattern: RegExp): number {
+		return this.requests.filter((r) => r.method === method && pattern.test(r.path)).length;
+	}
+}
+
+/** Exposes the protected `fetchImpl` field so tests can inject the fake. */
+class TestRunner extends Runner {
+	setFetch(fetchImpl: FetchLike): void {
+		this.fetchImpl = fetchImpl;
+	}
+}
+
+function setup(vars: Partial<Env> = {}) {
+	const storage = new FakeStorage();
+	const container = new FakeContainer();
+	const github = new FakeGitHub();
+	const pending: Promise<unknown>[] = [];
+	const ctx = {
+		storage,
+		container,
+		waitUntil: (promise: Promise<unknown>) => void pending.push(promise),
+		blockConcurrencyWhile: async (fn: () => Promise<unknown>) => fn(),
+	} as unknown as DurableObjectState;
+	const env = { GITHUB_TOKEN: "pat", ...vars } as Env;
+	const runner = new TestRunner(ctx, env);
+	runner.setFetch(github.fetch);
+	/** Waits for background work registered with `ctx.waitUntil`. */
+	const settle = () => Promise.all(pending.splice(0));
+	return { runner, storage, container, github, settle };
+}
+
+const REQUEST: LaunchRequest = {
+	jobId: 42,
+	jobName: "build",
+	owner: "wonbyte",
+	repo: "ember",
+	runnerName: "ember-42",
+	runnerLabels: ["self-hosted", "linux", "x64", "ember"],
+	instance: "standard-2",
+};
+
+const START = Date.UTC(2026, 0, 1);
+
+beforeEach(() => {
+	vi.useFakeTimers();
+	vi.setSystemTime(START);
+	// Keep expected warnings and errors out of the test output.
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "warn").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("Runner: launching", () => {
+	it("saves the job and schedules an immediate alarm", async () => {
+		const { runner, storage, container } = setup();
+		expect(await runner.launch(REQUEST)).toBe("accepted");
+		expect(storage.alarm).toBe(START);
+		expect(storage.data.get("state")).toMatchObject({ phase: "provisioning", jobId: 42 });
+		// Nothing slow happens until the alarm fires.
+		expect(container.running).toBe(false);
+	});
+
+	it("ignores a duplicate delivery", async () => {
+		const { runner, github } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(await runner.launch(REQUEST)).toBe("duplicate");
+		await runner.alarm();
+		expect(github.count("POST", /generate-jitconfig/)).toBe(1);
+	});
+
+	it("registers a JIT runner and starts the container", async () => {
+		const { runner, storage, container, github } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+
+		expect(github.requests[0]).toEqual({
+			method: "POST",
+			path: "/repos/wonbyte/ember/actions/runners/generate-jitconfig",
+			body: {
+				name: "ember-42",
+				runner_group_id: 1,
+				labels: ["self-hosted", "linux", "x64", "ember"],
+				work_folder: "_work",
+			},
+		});
+		expect(container.startOptions).toEqual({
+			image: container.images.runner,
+			instance: "standard-2",
+			enableInternet: true,
+			env: { ACTIONS_RUNNER_INPUT_JITCONFIG: "JIT-SECRET" },
+			labels: { job: "42", repo: "wonbyte/ember" },
+		});
+		expect(container.inactivityTimeout).toBe(360 * 60_000);
+		expect(storage.alarm).toBe(START + HEARTBEAT_MS);
+		expect(storage.data.get("state")).toMatchObject({ phase: "running", runnerId: 100 });
+	});
+
+	it("never writes the JIT config to storage", async () => {
+		const { runner, storage } = setup();
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(JSON.stringify([...storage.data])).not.toContain("JIT-SECRET");
+	});
+
+	it("registers on the organization when RUNNER_SCOPE is org", async () => {
+		const { runner, github } = setup({ RUNNER_SCOPE: "org", RUNNER_GROUP_ID: "3" });
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(github.requests[0]).toMatchObject({
+			path: "/orgs/wonbyte/actions/runners/generate-jitconfig",
+			body: { runner_group_id: 3 },
+		});
+	});
+
+	it("retries with backoff, then gives up and cleans up", async () => {
+		const { runner, storage, container, github } = setup();
+		github.failRegistrationWith = 403;
+		await runner.launch(REQUEST);
+
+		const delays: number[] = [];
+		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+			await runner.alarm();
+			delays.push((storage.alarm ?? 0) - Date.now());
+		}
+		expect(delays).toEqual([10_000, 20_000, 40_000, 80_000, 160_000]);
+		expect(container.running).toBe(false);
+
+		// The next alarm notices the attempts are used up.
+		await runner.alarm();
+		expect(storage.data.size).toBe(0);
+		expect(storage.alarm).toBeNull();
+		expect(github.count("POST", /generate-jitconfig/)).toBe(MAX_ATTEMPTS);
+	});
+
+	it("recovers once GitHub starts accepting the registration", async () => {
+		const { runner, container, github } = setup();
+		github.failRegistrationWith = 500;
+		await runner.launch(REQUEST);
+		await runner.alarm();
+		expect(container.running).toBe(false);
+
+		github.failRegistrationWith = undefined;
+		await runner.alarm();
+		expect(container.running).toBe(true);
+	});
+});
+
+describe("Runner: supervising", () => {
+	/** Launches and provisions, leaving a running container. */
+	async function running(vars: Partial<Env> = {}) {
+		const context = setup(vars);
+		await context.runner.launch(REQUEST);
+		await context.runner.alarm();
+		return context;
+	}
+
+	it("keeps a healthy, recently started container running", async () => {
+		const { runner, storage, container } = await running();
+		vi.advanceTimersByTime(HEARTBEAT_MS);
+		await runner.alarm();
+		expect(container.running).toBe(true);
+		expect(storage.alarm).toBe(Date.now() + HEARTBEAT_MS);
+	});
+
+	it("cleans up after the runner finishes its job and exits", async () => {
+		const { runner, storage, container, github, settle } = await running();
+		github.runnerStatus = "gone"; // Ephemeral runners deregister themselves.
+		container.exit?.resolve();
+		await settle();
+		// The exit monitor asks for an immediate alarm.
+		expect(storage.alarm).toBe(Date.now());
+
+		await runner.alarm();
+		expect(storage.data.size).toBe(0);
+		expect(storage.alarm).toBeNull();
+		expect(container.destroyed).toBe(false);
+	});
+
+	it("starts over when the container dies before running a job", async () => {
+		const { runner, storage, container, github, settle } = await running();
+		github.runnerStatus = "idle"; // Still registered: it never ran a job.
+		container.exit?.reject(new Error("boot failure"));
+		await settle();
+
+		await runner.alarm();
+		expect(storage.data.get("state")).toMatchObject({ phase: "provisioning", attempts: 1 });
+		expect(storage.data.get("state")).not.toHaveProperty("runnerId");
+		// The used-up registration is removed, and the retry is delayed.
+		expect(github.count("DELETE", /\/actions\/runners\/100$/)).toBe(1);
+		expect(storage.alarm).toBe(Date.now() + 10_000);
+
+		await runner.alarm();
+		expect(container.running).toBe(true);
+		expect(storage.data.get("state")).toMatchObject({ phase: "running", attempts: 2 });
+	});
+
+	it("stops an idle runner after the idle timeout", async () => {
+		const { runner, storage, container, github } = await running({ IDLE_TIMEOUT_MINUTES: "2" });
+		github.runnerStatus = "idle";
+
+		vi.advanceTimersByTime(60_000);
+		await runner.alarm();
+		expect(container.running).toBe(true);
+
+		vi.advanceTimersByTime(60_000);
+		await runner.alarm();
+		expect(container.destroyed).toBe(true);
+		expect(github.count("DELETE", /\/actions\/runners\/100$/)).toBe(1);
+		expect(storage.data.size).toBe(0);
+	});
+
+	it("does not stop a busy runner at the idle timeout, and asks GitHub only once", async () => {
+		const { runner, container, github } = await running({ IDLE_TIMEOUT_MINUTES: "1" });
+		github.runnerStatus = "busy";
+
+		for (let minute = 0; minute < 5; minute++) {
+			vi.advanceTimersByTime(60_000);
+			await runner.alarm();
+		}
+		expect(container.running).toBe(true);
+		expect(github.count("GET", /\/actions\/runners\/100$/)).toBe(1);
+	});
+
+	it("stops the container at the maximum job duration, even when busy", async () => {
+		const { runner, storage, container, github } = await running({ MAX_JOB_MINUTES: "10" });
+		github.runnerStatus = "busy";
+
+		vi.advanceTimersByTime(9 * 60_000);
+		await runner.alarm();
+		expect(container.running).toBe(true);
+
+		vi.advanceTimersByTime(60_000);
+		await runner.alarm();
+		expect(container.destroyed).toBe(true);
+		expect(storage.data.size).toBe(0);
+	});
+
+	it("destroys a container that lingers after its job completed", async () => {
+		const { runner, storage, container } = await running();
+		await runner.jobCompleted();
+		expect(storage.alarm).toBe(Date.now() + COMPLETION_GRACE_MS);
+
+		vi.advanceTimersByTime(COMPLETION_GRACE_MS);
+		await runner.alarm();
+		expect(container.destroyed).toBe(true);
+		expect(storage.data.size).toBe(0);
+	});
+
+	it("cancels an idle runner whose job was cancelled", async () => {
+		const { runner, container, github } = await running();
+		github.runnerStatus = "idle";
+		await runner.cancelIfIdle();
+		await runner.alarm();
+		expect(container.destroyed).toBe(true);
+	});
+
+	it("does not cancel a runner that is busy with another job", async () => {
+		const { runner, storage, container, github } = await running();
+		github.runnerStatus = "busy";
+		await runner.cancelIfIdle();
+		await runner.alarm();
+		expect(container.running).toBe(true);
+		expect(storage.data.has("cancelRequested")).toBe(false);
+	});
+
+	it("cancels before the container is started", async () => {
+		const { runner, storage, container, github } = setup();
+		await runner.launch(REQUEST);
+		await runner.cancelIfIdle();
+		await runner.alarm();
+		expect(container.running).toBe(false);
+		expect(github.requests).toEqual([]);
+		expect(storage.data.size).toBe(0);
+	});
+
+	it("keeps supervising when GitHub is unreachable", async () => {
+		const { runner, storage, container } = await running({ IDLE_TIMEOUT_MINUTES: "1" });
+		runner.setFetch(async () => {
+			throw new Error("network down");
+		});
+		vi.advanceTimersByTime(60_000);
+		await runner.alarm();
+		expect(container.running).toBe(true);
+		expect(storage.alarm).toBe(Date.now() + HEARTBEAT_MS);
+	});
+
+	it("ignores calls for jobs it does not know", async () => {
+		const { runner, storage } = setup();
+		await runner.jobCompleted();
+		await runner.cancelIfIdle();
+		await runner.alarm();
+		expect(storage.data.size).toBe(0);
+		expect(storage.alarm).toBeNull();
+	});
+});
+
+describe("Runner: reload while the container is running", () => {
+	it("restores the inactivity timeout and exit monitor in the constructor", async () => {
+		const storage = new FakeStorage();
+		const container = new FakeContainer();
+		container.running = true;
+		const ctx = {
+			storage,
+			container,
+			waitUntil: () => {},
+			blockConcurrencyWhile: async (fn: () => Promise<unknown>) => fn(),
+		} as unknown as DurableObjectState;
+
+		new TestRunner(ctx, { MAX_JOB_MINUTES: "45" } as Env);
+		await vi.waitFor(() => expect(container.inactivityTimeout).toBe(45 * 60_000));
+		expect(container.exit).toBeDefined();
+	});
+});
