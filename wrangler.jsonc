@@ -161,7 +161,7 @@
 		// contributors" for fork pull request workflows in each listed
 		// repository (see README.md, "Security"); Ember alone cannot stop
 		// GitHub from handing a fork's job to a runner started for another.
-		"ALLOWED_PUBLIC_REPOS": "wonbyte/blog",
+		"ALLOWED_PUBLIC_REPOS": "wonbyte/blog,wonbyte/stratadb",
 
 		// Hard limit on how long one job's container may live, in minutes.
 		// Cloudflare caps this at 360 (6 hours).
