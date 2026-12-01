@@ -1,0 +1,16 @@
+# Secrets for LOCAL development with `npm run dev`.
+#
+# Copy this file to `.dev.vars` (which is git-ignored) and fill in the values.
+# For the deployed Worker, set the same names with
+# `npx wrangler secret put <NAME>` instead. See README.md.
+
+# The secret you entered in the "Webhook secret" field on GitHub.
+GITHUB_WEBHOOK_SECRET=replace-me
+
+# Option A (recommended): GitHub App credentials.
+# The private key must be on one line here, with line breaks written as \n.
+#GITHUB_APP_ID=123456
+#GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+
+# Option B: a personal access token.
+#GITHUB_TOKEN=github_pat_...
