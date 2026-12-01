@@ -1,0 +1,46 @@
+# Checks for the Ember project itself: type checking, unit tests and an image
+# build. (This runs on a GitHub-hosted machine, so it works before Ember is
+# deployed.)
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Lets deploy.yml run these same checks before deploying.
+  workflow_call:
+
+# The job's GITHUB_TOKEN can only read the repository's code.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Third-party actions are pinned to a full commit SHA rather than a tag
+      # such as "v7". A tag can be moved to different code after you reviewed
+      # it; a commit SHA cannot. The comment records the matching version, and
+      # Dependabot (.github/dependabot.yml) keeps both up to date.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Do not leave the token in the checkout's git config for later
+          # steps to pick up; nothing here needs to push.
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      # `npm ci` installs exactly the versions recorded in package-lock.json.
+      - run: npm ci
+
+      # Generates Worker types, type-checks, then runs the unit tests.
+      - run: npm run check
+
+      # Make sure both variants of the runner image still build.
+      - run: docker build --platform linux/amd64 container
+      - run: docker build --platform linux/amd64 --build-arg WITH_DOCKER=true container

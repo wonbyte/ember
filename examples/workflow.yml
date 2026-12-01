@@ -1,0 +1,70 @@
+# Example workflow that runs on Ember runners.
+#
+# Copy this file into the repository you want to build, as
+# `.github/workflows/ci.yml`, and adjust the steps.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Actions are pinned to a full commit SHA: a tag such as "v7" can be moved to
+# different code later, a commit cannot. The comment records the version.
+
+# Give the job's GITHUB_TOKEN only the access it needs (here: read the code).
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # `ember` is the label configured as RUNNER_LABEL in wrangler.jsonc.
+    # It starts a machine of the DEFAULT_INSTANCE_TYPE size.
+    runs-on: ember
+
+    # Always set a timeout. It protects you from paying for a hung job, and
+    # must be below MAX_JOB_MINUTES (at most 360).
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The runner image is minimal, so install language toolchains with the
+      # usual setup-* actions, exactly as you would on GitHub-hosted runners.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+
+  build-large:
+    # Append a machine size to the label to choose a bigger (or smaller)
+    # machine for one job: ember-basic, ember-standard-1, ember-standard-2,
+    # ember-standard-3 or ember-standard-4.
+    runs-on: ember-standard-4
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: nproc && free -h && df -h /
+
+  docker:
+    # Add `-docker` for a machine with a running Docker daemon: needed for
+    # `docker build`, `docker compose`, `services:`, `container:` jobs and
+    # Docker-based actions. It can be combined with a size, as here.
+    runs-on: ember-standard-2-docker
+    timeout-minutes: 15
+    # A service container, started by the runner before the steps run.
+    services:
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker run --rm alpine:3 echo "hello from a container inside the job"
+      # Inner containers have no network of their own on Cloudflare; give
+      # them the job machine's network when they need one.
+      - run: docker run --rm --network=host alpine:3 wget -qO- https://example.com >/dev/null

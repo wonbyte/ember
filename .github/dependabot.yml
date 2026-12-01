@@ -1,0 +1,37 @@
+# Dependabot opens pull requests when dependencies have new versions.
+# https://docs.github.com/en/code-security/dependabot
+version: 2
+updates:
+  # The GitHub Actions runner version pinned in container/Dockerfile. This one
+  # matters most: GitHub stops sending jobs to runners that are too old.
+  - package-ecosystem: docker
+    directory: /container
+    schedule:
+      interval: weekly
+    # Merging an update deploys it to production straight away, so give new
+    # releases a week to have problems found and fixed by others first.
+    cooldown:
+      default-days: 7
+
+  # Wrangler, TypeScript and the test runner.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # Minor and patch updates arrive together in one pull request. A major
+    # update (which may break the build or the deploy) gets its own, so it
+    # can be reviewed on its own.
+    groups:
+      dev-dependencies:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # Actions used by .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

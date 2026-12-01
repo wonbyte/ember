@@ -1,0 +1,190 @@
+// Wrangler is Cloudflare's CLI. This file tells it what to deploy:
+//   1. a Worker (the HTTP endpoint that receives GitHub webhooks),
+//   2. a Durable Object class (one tiny stateful object per CI job), and
+//   3. a Container application (the image that actually runs the CI job).
+//
+// Reference: https://developers.cloudflare.com/workers/wrangler/configuration/
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+
+	// The Worker's name. Your webhook URL becomes
+	// https://ember.<your-subdomain>.workers.dev/webhook
+	"name": "ember",
+
+	// Entry point of the Worker code.
+	"main": "src/index.ts",
+
+	// Pins the Workers runtime behaviour to a known date so that future
+	// runtime changes cannot silently break the Worker.
+	"compatibility_date": "2026-11-29",
+
+	// Upload source maps so stack traces in logs point at TypeScript lines.
+	"upload_source_maps": true,
+
+	// Send `console.log` output from the Worker, the Durable Object and the
+	// container's stdout/stderr to Workers Logs (visible in the dashboard and
+	// with `wrangler tail`).
+	"observability": {
+		"enabled": true
+	},
+
+	// ---------------------------------------------------------------------
+	// The container image that runs each CI job.
+	// ---------------------------------------------------------------------
+	"containers": [
+		{
+			// Must match the exported Durable Object class in src/index.ts.
+			"class_name": "Runner",
+
+			// "durable_object" means our code decides, per job, which image and
+			// which machine size to start (see src/runner.ts). It is the
+			// policy Cloudflare recommends for new applications; the older
+			// "default" policy is deprecated.
+			"scheduling_policy": "durable_object",
+
+			// Named images. `wrangler deploy` builds each Dockerfile with your
+			// local Docker, pushes it to Cloudflare's registry, and exposes it
+			// to the Durable Object as `ctx.container.images.<name>`.
+			//
+			// Both images come from the same Dockerfile. "runner-docker" also
+			// contains a Docker daemon and is used by jobs that ask for it
+			// with a `-docker` label, e.g. `runs-on: ember-docker`. If you
+			// never need Docker in jobs, you may delete that entry to make
+			// deploys faster.
+			"images": {
+				"runner": {
+					"dockerfile": "./container/Dockerfile"
+				},
+				"runner-docker": {
+					"dockerfile": "./container/Dockerfile",
+					"build_vars": { "WITH_DOCKER": "true" }
+				}
+			}
+		}
+	],
+
+	// Makes the Durable Object namespace available to the Worker as
+	// `env.RUNNER`.
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "RUNNER",
+				"class_name": "Runner"
+			},
+			// A single shared object that enforces the concurrency limit and
+			// remembers which repositories are active (src/coordinator.ts).
+			{
+				"name": "COORDINATOR",
+				"class_name": "Coordinator"
+			}
+		]
+	},
+
+	// Declares the Durable Object classes and gives them SQLite-backed
+	// storage (the storage backend required for containers).
+	"exports": {
+		"Runner": {
+			"type": "durable-object",
+			"storage": "sqlite"
+		},
+		"Coordinator": {
+			"type": "durable-object",
+			"storage": "sqlite"
+		}
+	},
+
+	// Runs the Worker's `scheduled` handler every 5 minutes. It looks for
+	// queued jobs that have no runner, for example because GitHub failed to
+	// deliver a webhook (src/reconcile.ts). The format is "cron" syntax:
+	// minute, hour, day of month, month, day of week.
+	"triggers": {
+		"crons": ["*/5 * * * *"]
+	},
+
+	// Job metrics (start latency, duration, outcome) are written to this
+	// Workers Analytics Engine dataset; README.md shows how to query them.
+	// Optional: delete this block and metrics are simply not recorded.
+	"analytics_engine_datasets": [
+		{
+			"binding": "METRICS",
+			"dataset": "ember_jobs"
+		}
+	],
+
+	// OPTIONAL hardening: serve the webhook from your own domain instead of
+	// *.workers.dev. That lets you put a Cloudflare WAF rule in front of it
+	// which only admits GitHub's webhook IP addresses (see README.md,
+	// "Restricting who can reach the webhook"). To enable, uncomment both
+	// settings and replace the host name with one in a zone on your account.
+	// "workers_dev": false,
+	// "routes": [{ "pattern": "ember.example.com", "custom_domain": true }],
+
+	// Secrets are NOT stored in this file. Set them with
+	// `npx wrangler secret put <NAME>` (deployed Worker) or in a `.dev.vars`
+	// file (local development). See README.md ("Secrets") for the list.
+
+	// ---------------------------------------------------------------------
+	// Non-secret settings. Every value is a string. See README.md
+	// ("Configuration reference") for a full explanation of each one.
+	// ---------------------------------------------------------------------
+	"vars": {
+		// The label you put in `runs-on:`. Changing this to "acme" means
+		// workflows use `runs-on: acme` (or `acme-standard-4`, ...).
+		"RUNNER_LABEL": "ember",
+
+		// Machine size used for a plain `runs-on: ember`.
+		// One of: basic, standard-1, standard-2, standard-3, standard-4.
+		"DEFAULT_INSTANCE_TYPE": "standard-2",
+
+		// "repo": register each runner on the repository that queued the job.
+		// "org":  register each runner on the organization (GitHub
+		//         organizations only).
+		"RUNNER_SCOPE": "repo",
+
+		// Runner group to register runners in. 1 is GitHub's built-in
+		// "Default" group; only organizations can create other groups.
+		"RUNNER_GROUP_ID": "1",
+
+		// Comma-separated GitHub account names (users or organizations) that
+		// may use these runners, e.g. "wonbyte,my-other-org". Empty means
+		// "anyone who can send a correctly signed webhook".
+		"ALLOWED_OWNERS": "wonbyte",
+
+		// Comma-separated PUBLIC repositories ("owner/repo") that may use the
+		// runners. Anyone can open a pull request against a public
+		// repository, and a pull request from a fork runs the fork's own
+		// workflow files, so a stranger could otherwise run code on your
+		// Cloudflare account. Jobs from public repositories not listed here
+		// are ignored, and in listed ones jobs from forks are refused.
+		// Private repositories are governed by ALLOWED_OWNERS alone.
+		// IMPORTANT: also set "Require approval for all external
+		// contributors" for fork pull request workflows in each listed
+		// repository (see README.md, "Security"); Ember alone cannot stop
+		// GitHub from handing a fork's job to a runner started for another.
+		"ALLOWED_PUBLIC_REPOS": "wonbyte/blog,wonbyte/stratadb",
+
+		// Hard limit on how long one job's container may live, in minutes.
+		// Cloudflare caps this at 360 (6 hours).
+		"MAX_JOB_MINUTES": "360",
+
+		// A runner that has not picked up any job after this many minutes is
+		// shut down (for example because its job was cancelled).
+		"IDLE_TIMEOUT_MINUTES": "5",
+
+		// The most runners (containers) allowed at the same time, across all
+		// repositories. Further jobs wait in line. This is your cost
+		// guardrail. "0" removes the limit.
+		"MAX_CONCURRENT_RUNNERS": "20",
+
+		// OPTIONAL hardening: comma-separated host names that jobs may reach,
+		// e.g. "registry.npmjs.org,*.pypi.org,files.pythonhosted.org". When
+		// set, containers have no direct Internet access: only HTTP(S) to
+		// these hosts, plus the GitHub hosts every runner needs, is allowed.
+		// Empty means unrestricted. `*` matches any characters.
+		"EGRESS_ALLOWED_HOSTS": "",
+
+		// GitHub REST API base URL. Change only for GitHub Enterprise Server,
+		// e.g. "https://github.example.com/api/v3".
+		"GITHUB_API_URL": "https://api.github.com"
+	}
+}
