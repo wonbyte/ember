@@ -3,6 +3,7 @@ import type { Env } from "../src/env";
 import type { FetchLike } from "../src/github";
 import {
 	COMPLETION_GRACE_MS,
+	CONTAINER_CALL_TIMEOUT_MS,
 	HEARTBEAT_MS,
 	type LaunchRequest,
 	HARD_LIFETIME_MS,
@@ -12,6 +13,7 @@ import {
 	Runner,
 	TOMBSTONE_TTL_MS,
 	WAIT_POLL_MS,
+	withTimeout,
 } from "../src/runner";
 
 // ---------------------------------------------------------------------------
@@ -311,6 +313,92 @@ describe("Runner: launching", () => {
 		github.failRegistrationWith = undefined;
 		await runner.alarm();
 		expect(container.running).toBe(true);
+	});
+});
+
+describe("withTimeout", () => {
+	it("passes through a value that arrives in time", async () => {
+		await expect(withTimeout(Promise.resolve(7), 1_000, "x")).resolves.toBe(7);
+	});
+
+	it("passes through a rejection that arrives in time", async () => {
+		await expect(withTimeout(Promise.reject(new Error("boom")), 1_000, "x")).rejects.toThrow(
+			"boom",
+		);
+	});
+
+	it("rejects, naming the call, once the time is up", async () => {
+		const result = withTimeout(new Promise<never>(() => {}), 1_000, "Waiting");
+		const assertion = expect(result).rejects.toThrow("Waiting did not finish within 1000 ms");
+		await vi.advanceTimersByTimeAsync(1_000);
+		await assertion;
+	});
+});
+
+describe("Runner: container calls that never return", () => {
+	/** Runs one alarm while the clock moves past the container call timeout. */
+	async function alarmPastTimeout(runner: Runner): Promise<void> {
+		const done = runner.alarm();
+		await vi.advanceTimersByTimeAsync(CONTAINER_CALL_TIMEOUT_MS);
+		await done;
+	}
+
+	it("fails the attempt, cleans it up and retries when the inactivity timeout hangs", async () => {
+		const { runner, storage, container, github } = setup();
+		const original = container.setInactivityTimeout.bind(container);
+		container.setInactivityTimeout = () => new Promise<void>(() => {});
+		await runner.launch(REQUEST);
+
+		await alarmPastTimeout(runner);
+		// The half-started container is gone and its single-use registration
+		// removed, so the next attempt starts from scratch.
+		expect(container.destroyed).toBe(true);
+		expect(container.running).toBe(false);
+		expect(github.count("DELETE", /\/actions\/runners\/100$/)).toBe(1);
+		const state = storage.data.get("state") as Record<string, unknown>;
+		expect(state).toMatchObject({ phase: "provisioning", attempts: 1 });
+		expect(state.runnerId).toBeUndefined();
+		expect(storage.alarm).toBe(Date.now() + 10_000);
+
+		// The platform recovers: the second attempt starts normally.
+		container.setInactivityTimeout = original;
+		container.destroyed = false;
+		vi.setSystemTime(storage.alarm ?? 0);
+		await runner.alarm();
+		expect(container.running).toBe(true);
+		expect(storage.data.get("state")).toMatchObject({
+			phase: "running",
+			attempts: 2,
+			runnerId: 101,
+		});
+	});
+
+	it("fails the attempt before starting a container when egress setup hangs", async () => {
+		const { runner, storage, container, github } = setup({
+			EGRESS_ALLOWED_HOSTS: "github.com",
+		});
+		container.interceptOutboundHttp = () => new Promise<void>(() => {});
+		await runner.launch(REQUEST);
+
+		await alarmPastTimeout(runner);
+		expect(container.startOptions).toBeUndefined();
+		expect(github.count("DELETE", /\/actions\/runners\/100$/)).toBe(1);
+		expect(storage.data.get("state")).toMatchObject({ phase: "provisioning", attempts: 1 });
+	});
+
+	it("uses all attempts within the provisioning deadline before giving up", async () => {
+		const { runner, storage, container, github } = setup();
+		container.setInactivityTimeout = () => new Promise<void>(() => {});
+		await runner.launch(REQUEST);
+
+		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+			await alarmPastTimeout(runner);
+			vi.setSystemTime(storage.alarm ?? 0);
+		}
+		await runner.alarm();
+		expectFinished(storage);
+		expect(github.count("POST", /generate-jitconfig/)).toBe(MAX_ATTEMPTS);
+		expect(container.running).toBe(false);
 	});
 });
 

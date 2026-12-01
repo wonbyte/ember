@@ -71,6 +71,19 @@ export const COMPLETION_GRACE_MS = 30_000;
 export const MAX_ATTEMPTS = 5;
 
 /**
+ * Upper bound on each container call made while starting a runner (setting
+ * up egress interception, setting the inactivity timeout, destroying a
+ * half-started container). These calls normally return in milliseconds,
+ * but nothing guarantees they return at all: without a bound, one call that
+ * never settles holds the alarm handler until Cloudflare kills it at its
+ * 15-minute limit, which uses up the whole PROVISION_DEADLINE_MS on a single
+ * attempt, and the remaining attempts are never made. With it, a stuck call
+ * fails the attempt, which is then cleaned up and retried with backoff.
+ * MAX_ATTEMPTS attempts that each time out still fit in the deadline.
+ */
+export const CONTAINER_CALL_TIMEOUT_MS = 2 * 60_000;
+
+/**
  * Give up provisioning this long after the job got its concurrency slot (or
  * was queued, when there is no concurrency limit).
  */
@@ -118,6 +131,26 @@ export const HARD_LIFETIME_MS =
  */
 function retryDelayMs(attempts: number): number {
 	return 10_000 * 2 ** Math.max(0, attempts - 1);
+}
+
+/**
+ * Settles like `promise`, or rejects once `ms` milliseconds have passed,
+ * whichever comes first. The losing promise is left to settle on its own;
+ * its result is ignored.
+ *
+ * @param what Describes the call in the error message, e.g. "Setting the
+ *   inactivity timeout".
+ */
+export async function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`${what} did not finish within ${ms} ms`)), ms);
+	});
+	try {
+		return await Promise.race([promise, timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +477,13 @@ export class Runner extends DurableObject<Env> {
 				// that is when Cloudflare creates the certificate file the
 				// container's startup script installs (see entrypoint.sh).
 				const restricted = config.egressAllowedHosts.length > 0;
-				if (restricted) await this.restrictEgress(container, config.egressAllowedHosts);
+				if (restricted) {
+					await withTimeout(
+						this.restrictEgress(container, config.egressAllowedHosts),
+						CONTAINER_CALL_TIMEOUT_MS,
+						"Setting up egress interception",
+					);
+				}
 
 				container.start({
 					// One of the images built from container/Dockerfile; the
@@ -475,7 +514,11 @@ export class Runner extends DurableObject<Env> {
 
 			// Without this, Cloudflare stops a container shortly after its
 			// Durable Object goes quiet. The value is our hard job time limit.
-			await container.setInactivityTimeout(config.maxJobMs);
+			await withTimeout(
+				container.setInactivityTimeout(config.maxJobMs),
+				CONTAINER_CALL_TIMEOUT_MS,
+				"Setting the inactivity timeout",
+			);
 			this.observeExit();
 
 			state.phase = "running";
@@ -495,16 +538,20 @@ export class Runner extends DurableObject<Env> {
 			});
 		} catch (error) {
 			// Typical causes: GitHub API errors (bad credentials, missing
-			// permissions, rate limits) and invalid start options. Retry with
-			// a growing delay.
+			// permissions, rate limits), invalid start options and container
+			// calls that time out. Retry with a growing delay.
 			const delay = retryDelayMs(state.attempts);
 			log.error("Could not start a runner; will retry", {
 				...this.fields(state),
 				retryInMs: delay,
 				error,
 			});
+			await this.discardAttempt(state);
 			await this.ctx.storage.put(STATE_KEY, state);
-			await this.ctx.storage.setAlarm(now + delay);
+			// Count the delay from now, not from when the attempt began: an
+			// attempt that timed out took minutes, and the backoff would
+			// otherwise already have passed.
+			await this.ctx.storage.setAlarm(Date.now() + delay);
 		}
 	}
 
@@ -592,6 +639,42 @@ export class Runner extends DurableObject<Env> {
 		for (const host of allowed) {
 			await container.interceptOutboundHttp(host, proxy);
 			await container.interceptOutboundHttps(host, proxy);
+		}
+	}
+
+	/**
+	 * Undoes what a failed start attempt left behind, so that the next attempt
+	 * starts from scratch. A container that was started but could not be
+	 * fully set up (say, its inactivity timeout was never set) is destroyed:
+	 * keeping it would mean supervising a container that Cloudflare may stop
+	 * at any moment. The runner registration is removed because its JIT
+	 * config is single-use. Both steps are best effort: what they fail to
+	 * remove is cleaned up later (a leftover registration by the next
+	 * attempt's name conflict handling, or by `finish`).
+	 */
+	private async discardAttempt(state: RunnerState): Promise<void> {
+		const container = this.ctx.container;
+		if (container?.running) {
+			try {
+				await withTimeout(
+					container.destroy(),
+					CONTAINER_CALL_TIMEOUT_MS,
+					"Destroying the half-started container",
+				);
+			} catch (error) {
+				log.error("Could not destroy the half-started container", {
+					...this.fields(state),
+					error,
+				});
+			}
+		}
+		if (state.runnerId) {
+			try {
+				await this.github(loadConfig(this.env), state).deleteRunner(state.runnerId);
+				delete state.runnerId;
+			} catch (error) {
+				log.warn("Could not remove the runner registration", { ...this.fields(state), error });
+			}
 		}
 	}
 
